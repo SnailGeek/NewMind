@@ -1,0 +1,46 @@
+# NewMind 探索地图
+
+## Destination
+
+一个可安装进 Obsidian 的 v1 插件「NewMind」：在专用文件中绘制/编辑**向右逻辑图**，视觉严格对齐 `docs/style-reference.png` 的 XMind 经典深色样式，快捷键对齐 XMind for Mac。本地图的终点是**插件本身做出来**——决策探明后，执行并入本地图（经 Q1 确认）。
+
+## Notes
+
+- 领域：Obsidian 插件（TypeScript + Obsidian API + SVG 渲染）
+- 沟通语言：中文；术语以 `GLOSSARY.md` 为准（沿用 XMind 官方中文用词）
+- 会话应加载的 skill：`research`（研究票）、`prototype`（原型票）、`codebase-design`（模块设计时）
+- v1 范围基线（两轮 grilling 锁定，m00017–m00033）：
+  - 结构：仅向右逻辑图
+  - 编辑：选中、Tab 子节点、Enter 同级、Delete 删除、双击编辑文本、折叠/展开、撤销重做、方向键导航（单选）
+  - 节点文本：纯文本 + 软换行（编辑时 Enter 确认 / Shift+Enter 换行）；**富文本明确不进 v1**（Q14）
+  - 备注：纯文本备注 + 节点角标 + 点击弹出编辑器（Q15）
+  - 存储：一张图 = 一个专用 `.md` 文件（frontmatter + json 代码块）；命令面板 / 右键菜单「新建逻辑图」
+  - 视图：固定深色画布，不随 Obsidian 明暗主题；画布缩放 / 平移 / 适应画布
+  - 样式：严格对齐 `docs/style-reference.png`
+  - 平台：桌面端，macOS 优先验证；快捷键层按 Cmd/Ctrl 抽象编写
+  - 拖拽换位 v1 不做
+
+## Decisions so far
+
+<!-- 每条一行：已关闭票的结论摘要 + 链接 -->
+
+（暂无）
+
+## Not yet specified
+
+- 实现切片与排期：等 T1–T3 解决后立项
+- 拖拽换位与自由排序
+- 局部富文本四件套（加粗 / 斜体 / 文字颜色 / 高亮背景；Q14 结论）
+- Windows 快捷键适配与验证（快捷键层已按 Cmd/Ctrl 抽象，迁移成本预留）
+- 多选与框选
+- 明暗主题适配
+- 任意笔记内嵌 `logicmind` 代码块视图
+- 移动端
+- 备注富文本化；字号 / 字体族 / 下划线 / 删除线
+
+## Out of scope
+
+- `.xmind` 文件互导（v2 另立工程）
+- Markdown 大纲双向同步
+- 多结构支持（树状图 / 鱼骨图 / 括号图等）
+- 主题系统（v1 固定经典深色一套）
