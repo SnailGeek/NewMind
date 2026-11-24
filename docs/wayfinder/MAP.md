@@ -24,7 +24,7 @@
 
 <!-- 每条一行：已关闭票的结论摘要 + 链接 -->
 
-（暂无）
+- [T1 · XMind macOS 默认快捷键清单](tickets/t1-xmind-macos-hotkeys.md)：官方快捷键已收齐（Tab / Return / Delete / ⌘Z / ⌘+/ 折叠 toggle / ⇧⌘N 备注 / ⌘R 回中心等）；方向键导航、适应画布、平移无官方记录，自行定义。详见 [研究文件](../research/xmind-macos-hotkeys.md)。
 
 ## Not yet specified
 
