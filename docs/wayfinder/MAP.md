@@ -25,6 +25,7 @@
 <!-- 每条一行：已关闭票的结论摘要 + 链接 -->
 
 - [T1 · XMind macOS 默认快捷键清单](tickets/t1-xmind-macos-hotkeys.md)：官方快捷键已收齐（Tab / Return / Delete / ⌘Z / ⌘+/ 折叠 toggle / ⇧⌘N 备注 / ⌘R 回中心等）；方向键导航、适应画布、平移无官方记录，自行定义。详见 [研究文件](../research/xmind-macos-hotkeys.md)。
+- [T2 · XMind 经典深色样式常量](tickets/t2-xmind-classic-dark-style.md)：基准图的画布、前四色、三级字号、几何间距和连接线已完成像素实测；实测值与推测值分记。第 5 个以后配色及折叠控件转入 T4 采集。详见 [研究文件](../research/xmind-classic-dark-style.md)。
 
 ## Not yet specified
 

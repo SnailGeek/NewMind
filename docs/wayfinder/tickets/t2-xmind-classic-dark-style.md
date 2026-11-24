@@ -1,6 +1,6 @@
 # T2 · XMind 经典深色样式常量
 
-- 状态：in progress（研究子代理已派出）
+- 状态：closed（2026-11-25 解决）
 - 类型：wayfinder:research（AFK）
 - 阻塞：无
 
@@ -10,4 +10,11 @@
 
 ## Resolution
 
-（待研究完成后填写）
+✅ 已解决。完整常量、像素采样依据、贝塞尔拟合路径及 CSS 建议见 [`docs/research/xmind-classic-dark-style.md`](../../research/xmind-classic-dark-style.md)。
+
+关键结论：
+- 画布 `#0D0D0D`；中心主题白底黑字；前四个分支依次为 `#F2F2F2 / #F22916 / #F2B804 / #233ED9`。
+- 三级字号为 `56 / 36 / 28px`，节点圆角约 `16px`，连接线宽 `4px`。
+- 子主题色接近「分支色 20% 混入背景色」，但不是已证明的透明度公式；精确复刻使用研究文件中的实体色表。
+- 曲线控制点来自像素拟合，不冒充 XMind 官方布局算法；动态布局仍需实现统一规则并做视觉回归。
+- 第 5 个及以后分支配色、折叠控件外观无法从当前基准图和官方文档确定，graduated 为 [T4 · 采集 XMind 扩展配色与折叠控件样例](t4-xmind-extended-style-samples.md)。
