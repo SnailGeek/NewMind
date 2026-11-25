@@ -149,6 +149,26 @@ describe("NewMindView 键盘编辑", () => {
     expect(documentOf(harness.view).root.children).toHaveLength(6);
   });
 
+  it("新节点带占位文字、编辑时全选，空文本提交不改数据", () => {
+    press(window, { key: "Tab" });
+    let editor = editorOf(harness.view);
+    expect(editor.value).toBe("分支主题");
+    expect(editor.selectionStart).toBe(0);
+    expect(editor.selectionEnd).toBe("分支主题".length);
+
+    // 编辑中按 Tab 由 textarea 上的处理器接管：先提交，再给这个节点加子节点。
+    press(editorOf(harness.view), { key: "Tab" });
+    editor = editorOf(harness.view);
+    expect(editor.value).toBe("子主题");
+
+    editor.value = "   ";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
+    const created = documentOf(harness.view).root.children[4]!;
+    expect(created.text).toBe("分支主题");
+    expect(created.children[0]!.text).toBe("子主题");
+  });
+
   it("空格进入编辑，Enter 提交文本", () => {
     press(window, { key: " " });
     const editor = editorOf(harness.view);
@@ -193,12 +213,19 @@ describe("NewMindView 键盘编辑", () => {
     expect(nodes(harness.view)).toHaveLength(9);
   });
 
-  it("⌘Z 撤销刚才的编辑，⇧⌘Z 重做", () => {
+  it("⌘Z 撤销刚才的新增，⇧⌘Z 重做", () => {
     press(window, { key: "Tab" });
+    const editor = editorOf(harness.view);
+    editor.value = "新主题";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
     expect(documentOf(harness.view).root.children).toHaveLength(5);
-    press(editorOf(harness.view), { key: "Escape" });
+
+    // 新增 + 写入文本是两条历史：两次撤销才回到 4 个分支。
+    press(window, { key: "z", metaKey: true });
     press(window, { key: "z", metaKey: true });
     expect(documentOf(harness.view).root.children).toHaveLength(4);
+    press(window, { key: "z", metaKey: true, shiftKey: true });
     press(window, { key: "z", metaKey: true, shiftKey: true });
     expect(documentOf(harness.view).root.children).toHaveLength(5);
   });

@@ -33,18 +33,31 @@ export type ChartCommandResult = {
   changed: boolean;
   mutated: boolean;
   editNodeId?: string;
+  /** 新建节点后编辑时全选占位文字，直接打字即可替换（与 XMind 一致）。 */
+  editSelectAll?: boolean;
 };
 
 type Location = {
   node: NewMindNode;
   parent: NewMindNode | null;
   index: number;
+  depth: number;
 };
 
-function findLocation(root: NewMindNode, id: string, parent: NewMindNode | null = null): Location | null {
-  if (root.id === id) return { node: root, parent, index: parent ? parent.children.indexOf(root) : 0 };
+/** 与 XMind 一致的占位文字：一级分支叫「分支主题」，更深层叫「子主题」。 */
+export function defaultTextForDepth(depth: number): string {
+  return depth <= 1 ? "分支主题" : "子主题";
+}
+
+function findLocation(
+  root: NewMindNode,
+  id: string,
+  parent: NewMindNode | null = null,
+  depth = 0,
+): Location | null {
+  if (root.id === id) return { node: root, parent, index: parent ? parent.children.indexOf(root) : 0, depth };
   for (const child of root.children) {
-    const result = findLocation(child, id, root);
+    const result = findLocation(child, id, root, depth + 1);
     if (result) return result;
   }
   return null;
@@ -132,13 +145,19 @@ export class ChartStore {
       changed: selectedId !== state.selectedId,
       mutated: false,
     });
-    const mutation = (document: NewMindDocument, selectedId: string, editNodeId?: string): ChartCommandResult => {
+    const mutation = (
+      document: NewMindDocument,
+      selectedId: string,
+      editNodeId?: string,
+      editSelectAll = false,
+    ): ChartCommandResult => {
       const result: ChartCommandResult = {
         state: { document, selectedId },
         changed: true,
         mutated: true,
       };
       if (editNodeId !== undefined) result.editNodeId = editNodeId;
+      if (editSelectAll) result.editSelectAll = true;
       return result;
     };
 
@@ -168,14 +187,14 @@ export class ChartStore {
     switch (command.type) {
       case "add-child": {
         if (!location) return unchanged();
-        const child = createNode("", this.uniqueId(document));
+        const child = createNode(defaultTextForDepth(location.depth + 1), this.uniqueId(document));
         location.node.children.push(child);
         delete location.node.collapsed;
-        return mutation(document, child.id, child.id);
+        return mutation(document, child.id, child.id, true);
       }
       case "add-sibling": {
         if (!location) return unchanged();
-        const sibling = createNode("", this.uniqueId(document));
+        const sibling = createNode(defaultTextForDepth(location.depth || 1), this.uniqueId(document));
         if (!location.parent) {
           location.node.children.push(sibling);
           delete location.node.collapsed;
@@ -183,7 +202,7 @@ export class ChartStore {
           const offset = command.position === "after" ? 1 : 0;
           location.parent.children.splice(location.index + offset, 0, sibling);
         }
-        return mutation(document, sibling.id, sibling.id);
+        return mutation(document, sibling.id, sibling.id, true);
       }
       case "delete": {
         if (!location?.parent) return unchanged();
@@ -200,12 +219,14 @@ export class ChartStore {
       }
       case "insert-parent": {
         if (!location?.parent) return unchanged();
-        const parent = createNode("", this.uniqueId(document));
+        const parent = createNode(defaultTextForDepth(location.depth), this.uniqueId(document));
         parent.children.push(location.node);
         location.parent.children[location.index] = parent;
-        return mutation(document, parent.id, parent.id);
+        return mutation(document, parent.id, parent.id, true);
       }
       case "set-text": {
+        // 空文本没有意义（节点会变成看不见的空框），直接当作没有修改。
+        if (command.text.trim() === "") return unchanged();
         const target = findLocation(document.root, command.id)?.node;
         if (!target) return unchanged();
         const text = normalizeNewlines(command.text);

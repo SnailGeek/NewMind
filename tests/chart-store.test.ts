@@ -22,12 +22,12 @@ describe("ChartStore", () => {
     const store = new ChartStore(createDocument("中心", "root"), idSequence());
     const added = store.execute({ type: "add-child" });
     expect(added.editNodeId).toBe("new_1");
-    expect(added.state.document.root.children[0]).toMatchObject({ id: "new_1", text: "" });
+    expect(added.state.document.root.children[0]).toMatchObject({ id: "new_1", text: "分支主题" });
     store.execute({ type: "set-text", id: "new_1", text: "第一行\n第二行" });
     expect(store.getState().document.root.children[0]!.text).toBe("第一行\n第二行");
 
     expect(store.undo()).toBe(true);
-    expect(store.getState().document.root.children[0]!.text).toBe("");
+    expect(store.getState().document.root.children[0]!.text).toBe("分支主题");
     expect(store.getState().selectedId).toBe("new_1");
     expect(store.undo()).toBe(true);
     expect(store.getState().document.root.children).toHaveLength(0);

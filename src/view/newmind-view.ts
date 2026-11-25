@@ -535,7 +535,7 @@ export class NewMindView extends TextFileView {
     if (this.editingId) this.commitEdit();
     const result = store.execute(command);
     if (result.changed) {
-      if (result.editNodeId) this.startEdit(result.editNodeId);
+      if (result.editNodeId) this.startEdit(result.editNodeId, result.editSelectAll === true);
       else this.ensureVisible(store.getState().selectedId);
       this.render();
     }
@@ -553,7 +553,7 @@ export class NewMindView extends TextFileView {
     store.execute({ type: "set-text", id, text });
   }
 
-  private startEdit(id: string): void {
+  private startEdit(id: string, selectAll = false): void {
     if (this.editingId === id) return;
     if (this.editingId) this.commitEdit();
     const node = this.layout?.nodeById.get(id);
@@ -563,7 +563,8 @@ export class NewMindView extends TextFileView {
     editor.value = node.text;
     this.render();
     editor.focus({ preventScroll: true });
-    editor.setSelectionRange(editor.value.length, editor.value.length);
+    if (selectAll) editor.setSelectionRange(0, editor.value.length);
+    else editor.setSelectionRange(editor.value.length, editor.value.length);
     editor.scrollTop = 0;
   }
 
@@ -579,7 +580,8 @@ export class NewMindView extends TextFileView {
   }
 
   private cancelEdit(): void {
-    if (!this.editingId) return;
+    const id = this.editingId;
+    if (!id) return;
     this.editingId = null;
     this.setEditorVisible(false);
     this.render();
