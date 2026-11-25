@@ -21,3 +21,4 @@
 - 尚缺：真实 Obsidian 内的交互与视觉确认；确认后补 Resolution 并关闭本票。
 - 2026-11-25 21:35：补 jsdom 视图集成测试（`tests/view-integration.test.ts`，`tests/support/obsidian-stub.ts`），`npm test` 现 48 项通过。**测试抓到真实缺陷**：`save()` 原来拿磁盘文本与「待写 payload」比较来判断冲突，导致任何本地编辑都被误判为外部修改、永远存不下去；已改为逐字比较「最近一次读到的磁盘原文」与磁盘现状，并在冲突后提供显式覆盖/重新载入。顺带加了无 canvas 环境的文字测量回退，避免视图构造直接抛错。
 - 2026-11-25 21:40：补三条交互测试（双击进编辑、备注角标开弹窗、折叠角标折分支），`npm test` 51 项通过。新增 `docs/examples/style-parity.newmind.md`（与参考图同文案）与 `tools/preview.ts` 的 `?mode=pixel` 1:1 取景，产出 `docs/preview/preview-1x.png`、`docs/preview/diff.png`；与 `docs/style-reference.png` 的像素比对：平均绝对差 3.49/255、差值 >30 占 2.77%、内容框几何误差 ≤2px（全局最优平移 (-1,+1) 可把差值降到 2.71，说明只剩 1px 级取景偏差与文字抗锯齿差）。
+- 2026-11-25 21:45：构建产物已重装到 `/Users/zero/Nutstore Files/知识库/.obsidian/plugins/newmind/`（main.js 39KB、manifest.json、styles.css，与仓库构建逐字节一致）。等待用户在 Obsidian 里重载插件后完成人工验收；自动验证到此为止。
