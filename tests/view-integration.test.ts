@@ -224,6 +224,41 @@ describe("NewMindView 保存与冲突", () => {
     expect(harness.view.containerEl.querySelector(".newmind-banner")?.textContent).toContain("磁盘上被修改");
   });
 
+  it("双击节点进入编辑", async () => {
+    const node = nodes(harness.view).find((el) => el.getAttribute("data-node-id") === "topic-1-1")!;
+    node.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("子主题");
+  });
+
+  it("备注角标可打开并再次编辑备注", async () => {
+    press(window, { key: "ArrowRight" });
+    press(window, { key: "N", metaKey: true, shiftKey: true });
+
+    const first = document.querySelector(".modal-container")!;
+    expect(first).not.toBeNull();
+    const input = first.querySelector("textarea") as HTMLTextAreaElement;
+    input.value = "只有这里有说明";
+    Array.from(first.querySelectorAll("button")).find((b) => b.textContent === "保存备注")!.click();
+    expect(document.querySelector(".modal-container")).toBeNull();
+
+    const badge = harness.view.containerEl.querySelector("[data-note-id='topic-1']")!;
+    expect(badge).not.toBeNull();
+    badge.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    const reopened = document.querySelector(".modal-container");
+    expect(reopened).not.toBeNull();
+    expect((reopened!.querySelector("textarea") as HTMLTextAreaElement).value).toBe("只有这里有说明");
+  });
+
+  it("折叠角标可以折叠分支", async () => {
+    press(window, { key: "ArrowRight" });
+    const badge = harness.view.containerEl.querySelector("[data-collapse-id]");
+    expect(badge).not.toBeNull();
+    badge!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    expect(nodes(harness.view)).toHaveLength(8);
+  });
+
   it("没有改动时不产生写入", async () => {
     await harness.view.save();
     expect(harness.writes).toHaveLength(0);

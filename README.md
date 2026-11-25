@@ -107,7 +107,9 @@ npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例�
 ## 验证状态
 
 - `npx tsc --noEmit`：通过
-- `npm test`：48 项通过（文档模型 11、文件格式 11、布局与场景 9、jsdom 里的视图集成 17）
+- `npm test`：51 项通过（文档模型 11、文件格式 11、布局与场景 9、jsdom 里的视图集成 20）
 - `npm run smoke`：构建产物可加载，注册 1 个视图、3 条命令、1 个 ribbon、2 个事件
-- 浏览器渲染截图与 `docs/style-reference.png` 人工比对：结构、四色、字号、圆角、线宽、间距一致
+- 与参考图的 1:1 像素比对（`docs/preview/preview-1x.png`，同文案样例 `docs/examples/style-parity.newmind.md`）：
+  平均绝对差 3.49/255，差值 >30 的像素占 2.77%；非背景内容框参考图 (80,44)-(1077,613)、本插件 (79,43)-(1077,612)，
+  几何误差 ≤2px，残差集中在文字抗锯齿边缘
 - 真实 Obsidian 交互验收：待用户确认（见 T10）

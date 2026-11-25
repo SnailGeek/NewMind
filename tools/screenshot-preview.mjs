@@ -22,7 +22,8 @@ const executablePath = path.join(
 );
 
 const output = process.argv[2] ?? "docs/preview/preview.png";
-const pageUrl = new URL("../docs/preview/index.html", import.meta.url).href;
+const query = process.argv[3] ?? "";
+const pageUrl = new URL("../docs/preview/index.html", import.meta.url).href + query;
 
 const browser = await playwrightCore.chromium.launch({ executablePath });
 const page = await browser.newPage({ viewport: { width: 1198, height: 654 }, deviceScaleFactor: 2 });
