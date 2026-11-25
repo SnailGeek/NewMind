@@ -19,6 +19,7 @@
   - 样式：严格对齐 `docs/style-reference.png`
   - 平台：桌面端，macOS 优先验证；快捷键层按 Cmd/Ctrl 抽象编写
   - 拖拽换位 v1 不做
+- 实现规格：`docs/v1-implementation-spec.md`；切片：T6 文档模型 → T7 文件视图 / T8 SVG 绘制 → T9 交互 → T10 整体验证与安装包
 
 ## Decisions so far
 
@@ -31,7 +32,6 @@
 
 ## Not yet specified
 
-- 实现切片与排期：T5 API 研究完成后立项
 - 拖拽换位与自由排序
 - 局部富文本四件套（加粗 / 斜体 / 文字颜色 / 高亮背景；Q14 结论）
 - Windows 快捷键适配与验证（快捷键层已按 Cmd/Ctrl 抽象，迁移成本预留）
