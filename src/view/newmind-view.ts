@@ -178,7 +178,9 @@ export class NewMindView extends TextFileView {
     this.registerDomEvent(editor, "compositionend", () => {
       this.composing = false;
     });
-    this.registerDomEvent(window, "keydown", (event) => this.onWindowKeydown(event));
+    // 捕获阶段监听：Obsidian 的全局快捷键处理跑在 document 的冒泡阶段，
+    // 冒泡阶段注册会被它抢先（⌘/、⌘Enter、⇧⌘N 在真机里就是这样失效的）。
+    this.registerDomEvent(window, "keydown", (event) => this.onWindowKeydown(event), { capture: true });
 
     if (typeof ResizeObserver !== "undefined") {
       const observer = new ResizeObserver(() => {
@@ -529,7 +531,8 @@ export class NewMindView extends TextFileView {
     this.statusEl.textContent = payload === this.baseline ? "已保存" : "未保存的更改";
   }
 
-  private runCommand(command: ChartCommand): ChartCommandResult | null {
+  /** 命令面板也走这条路：内部快捷键与 Obsidian 命令必须完全同一套行为。 */
+  runCommand(command: ChartCommand): ChartCommandResult | null {
     const store = this.store;
     if (!store) return null;
     if (this.editingId) this.commitEdit();
@@ -588,7 +591,7 @@ export class NewMindView extends TextFileView {
     this.focusCanvas();
   }
 
-  private openNote(): void {
+  openNote(): void {
     const store = this.store;
     if (!store) return;
     const id = store.getState().selectedId;
@@ -880,7 +883,6 @@ export class NewMindView extends TextFileView {
   }
 
   private onWindowKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented) return;
     if (this.editingId) return;
     if (!this.isActiveView()) return;
     if (document.querySelector(".modal-container") !== null) return;
@@ -906,7 +908,7 @@ export class NewMindView extends TextFileView {
         else this.undo();
         return;
       }
-      if (key === "/") {
+      if (key === "/" || key === "?" || event.code === "Slash") {
         event.preventDefault();
         event.stopPropagation();
         this.runCommand(event.shiftKey ? { type: "toggle-all-collapse" } : { type: "toggle-collapse" });

@@ -178,7 +178,7 @@ const failures = [];
 if (!registered.views.some((entry) => entry.type === "newmind-chart")) {
   failures.push("未注册 newmind-chart 视图");
 }
-if (registered.commands.length < 3) {
+if (registered.commands.length < 6) {
   failures.push(`命令数量不足：${registered.commands.length}`);
 }
 if (registered.ribbons.length === 0) {

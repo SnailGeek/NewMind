@@ -45,6 +45,39 @@ export default class NewMindPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "edit-note",
+      name: "编辑选中主题的备注",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        if (!view) return false;
+        if (!checking) view.openNote();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "toggle-collapse",
+      name: "折叠 / 展开选中主题",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        if (!view) return false;
+        if (!checking) view.runCommand({ type: "toggle-collapse" });
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "insert-parent",
+      name: "插入父主题",
+      checkCallback: (checking) => {
+        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        if (!view) return false;
+        if (!checking) view.runCommand({ type: "insert-parent" });
+        return true;
+      },
+    });
+
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         void this.handleFileOpen(file);

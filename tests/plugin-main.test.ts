@@ -128,12 +128,15 @@ beforeEach(async () => {
 });
 
 describe("插件入口注册", () => {
-  it("注册视图、三条命令与 ribbon", () => {
+  it("注册视图、命令与 ribbon", () => {
     expect(harness.plugin.views.map((view) => view.type)).toEqual(["newmind-chart"]);
     expect(harness.plugin.commands.map((command) => command.id)).toEqual([
       "create-chart",
       "open-as-chart",
       "open-as-markdown",
+      "edit-note",
+      "toggle-collapse",
+      "insert-parent",
     ]);
     expect(harness.plugin.ribbonIcons).toHaveLength(1);
     expect(harness.plugin.ribbonIcons[0]!.icon).toBe("git-fork");

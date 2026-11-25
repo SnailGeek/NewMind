@@ -131,6 +131,51 @@ describe("NewMindView 渲染", () => {
   });
 });
 
+describe("NewMindView 与 Obsidian 全局快捷键抢事件", () => {
+  /** 模拟 Obsidian：在 document 的冒泡阶段先把 Cmd 组合键吃掉。 */
+  function withObsidianSwallowing(handler: () => void): void {
+    const swallow = (event: KeyboardEvent) => {
+      if (!event.metaKey && !event.ctrlKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    document.addEventListener("keydown", swallow);
+    try {
+      handler();
+    } finally {
+      document.removeEventListener("keydown", swallow);
+    }
+  }
+
+  it("⌘/ 折叠仍然生效", () => {
+    press(window, { key: "ArrowRight" });
+    const before = nodes(harness.view).length;
+    withObsidianSwallowing(() => press(window, { key: "/", metaKey: true }));
+    expect(nodes(harness.view).length).toBeLessThan(before);
+  });
+
+  it("⇧⌘/ 全部折叠仍然生效（美式键盘上报 key=?）", () => {
+    press(window, { key: "ArrowRight" });
+    withObsidianSwallowing(() => press(window, { key: "?", metaKey: true, shiftKey: true, code: "Slash" }));
+    expect(nodes(harness.view)).toHaveLength(1);
+  });
+
+  it("⌘Enter 插入父主题仍然生效", () => {
+    press(window, { key: "ArrowRight" });
+    const branchId = documentOf(harness.view).root.children[0]!.id;
+    withObsidianSwallowing(() => press(window, { key: "Enter", metaKey: true }));
+    const first = documentOf(harness.view).root.children[0]!;
+    expect(first.id).not.toBe(branchId);
+    expect(first.children.map(child => child.id)).toEqual([branchId]);
+  });
+
+  it("⇧⌘N 仍然打开备注弹窗", () => {
+    press(window, { key: "ArrowRight" });
+    withObsidianSwallowing(() => press(window, { key: "N", metaKey: true, shiftKey: true }));
+    expect(document.querySelector(".modal-container")).not.toBeNull();
+  });
+});
+
 describe("NewMindView 键盘编辑", () => {
   it("Tab 给选中节点加子主题", () => {
     press(window, { key: "Tab" });
