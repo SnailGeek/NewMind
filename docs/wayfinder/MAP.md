@@ -30,9 +30,9 @@
 - [T3 · NewMind 文件格式草案](tickets/t3-file-format-prototype.md)：用户确认 `version + root`、稳定 ID、顺序派生色、节点内备注与折叠态；严格校验防止静默数据丢失，未来富文本须升版本。详见 [文件格式 v1](../file-format-v1.md)。
 - [T5 · Obsidian 自定义图视图与持久化 API](tickets/t5-obsidian-view-api.md)：采用 `TextFileView` + 标记检测 + `Vault.process` 冲突保护；不按扩展劫持普通 Markdown。详见 [研究文件](../research/obsidian-custom-view-api.md)。
 - [T6 · 文档模型与文件格式实现](tickets/t6-document-model.md)：严格解析/序列化、树命令和撤销重做已完成；21 项纯模块测试及 TypeScript 检查通过。
-- [T7 · Obsidian 插件骨架与文件视图](tickets/t7-obsidian-integration.md)：`TextFileView` + `Vault.process` 语义比较保存；只有带 `newmind: true` 标记的文件才自动切换视图，普通 Markdown 不被劫持；冲突/坏文件只读不写坏。普通 Markdown 内容不在插件控制范围，专用文件整体由插件重建。
-- [T8 · SVG 向右布局与经典深色绘制](tickets/t8-svg-layout-style.md)：布局与绘制拆成纯布局 + 纯 scene + 无 Obsidian 依赖的 SVG painter；示例图几何与 `docs/style-reference.png` 对齐，视觉比对通过（未做像素级 diff，第 5+ 分支为四色循环）。
-- [T9 · 图编辑、备注与画布交互](tickets/t9-chart-interactions.md)：快捷键按 T1 的 v1 子集落地，画布快捷键统一 `preventDefault` + `stopPropagation` 且仅在活跃视图响应；`Backspace` 只删当前节点（子节点提升），`Delete` 删整棵子树。
+- [T7 · Obsidian 插件骨架与文件视图](tickets/t7-obsidian-integration.md)：`TextFileView` + `Vault.process` 语义比较保存；只有带 `newmind: true` 标记的文件才自动切换视图，普通 Markdown 不被劫持；冲突判定用「最近一次读到的磁盘原文」逐字比较（语义比较会把本地编辑误判成外部修改、也会静默覆盖 JSON 块外追加的文字）；坏文件只读不写坏。普通 Markdown 内容不在插件控制范围，专用文件整体由插件重建。
+- [T8 · SVG 向右布局与经典深色绘制](tickets/t8-svg-layout-style.md)：布局与绘制拆成纯布局 + 纯 scene + 无 Obsidian 依赖的 SVG painter；示例图几何与 `docs/style-reference.png` 对齐，视觉比对通过，并补了 1:1 像素比对（同文案样例下平均绝对差 3.49/255、差值 >30 占 2.77%、几何误差 ≤2px；第 5+ 分支为四色循环）。
+- [T9 · 图编辑、备注与画布交互](tickets/t9-chart-interactions.md)：快捷键按 T1 的 v1 子集落地，画布快捷键统一 `preventDefault` + `stopPropagation` 且仅在活跃视图响应；`Backspace` 只删当前节点（子节点提升），`Delete` 删整棵子树。jsdom 里跑通了完整视图生命周期（渲染/编辑/保存/冲突/角标点击），并因此发现并修复了「保存必定被判定为冲突」的缺陷。
 
 ## Not yet specified
 
