@@ -29,6 +29,7 @@
 - [T2 · XMind 经典深色样式常量](tickets/t2-xmind-classic-dark-style.md)：基准图的画布、前四色、三级字号、几何间距和连接线已完成像素实测；实测值与推测值分记。第 5 个以后配色及折叠控件转入 T4 采集。详见 [研究文件](../research/xmind-classic-dark-style.md)。
 - [T3 · NewMind 文件格式草案](tickets/t3-file-format-prototype.md)：用户确认 `version + root`、稳定 ID、顺序派生色、节点内备注与折叠态；严格校验防止静默数据丢失，未来富文本须升版本。详见 [文件格式 v1](../file-format-v1.md)。
 - [T5 · Obsidian 自定义图视图与持久化 API](tickets/t5-obsidian-view-api.md)：研究中；确认专用 `.md` 的公开打开/保存路径后进入实现切片。
+- [T6 · 文档模型与文件格式实现](tickets/t6-document-model.md)：严格解析/序列化、树命令和撤销重做已完成；21 项纯模块测试及 TypeScript 检查通过。
 
 ## Not yet specified
 

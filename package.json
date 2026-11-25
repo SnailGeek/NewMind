@@ -1,0 +1,27 @@
+{
+  "name": "newmind-obsidian",
+  "version": "0.1.0",
+  "description": "XMind-style right-facing logic charts in dedicated Markdown files.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "keywords": [
+    "obsidian",
+    "mindmap",
+    "logic-chart",
+    "xmind"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^26.6.10",
+    "esbuild": "^0.28.2",
+    "obsidian": "^1.14.4",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
