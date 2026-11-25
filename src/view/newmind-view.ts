@@ -912,6 +912,13 @@ export class NewMindView extends TextFileView {
         this.runCommand(event.shiftKey ? { type: "toggle-all-collapse" } : { type: "toggle-collapse" });
         return;
       }
+      if (key === "Enter") {
+        // 插入父主题：把选中节点包一层。XMind 官方文档没记录这个快捷键，这里按 ⌘Enter 自定义。
+        event.preventDefault();
+        event.stopPropagation();
+        this.runCommand({ type: "insert-parent" });
+        return;
+      }
       if (event.shiftKey && lower === "n") {
         event.preventDefault();
         event.stopPropagation();

@@ -169,6 +169,22 @@ describe("NewMindView 键盘编辑", () => {
     expect(created.children[0]!.text).toBe("子主题");
   });
 
+  it("⌘Enter 插入父主题，把选中节点包进新父节点", () => {
+    press(window, { key: "ArrowRight" });
+    const branchId = documentOf(harness.view).root.children[0]!.id;
+    press(window, { key: "Enter", metaKey: true });
+
+    const first = documentOf(harness.view).root.children[0]!;
+    expect(first.id).not.toBe(branchId);
+    expect(first.children.map(child => child.id)).toEqual([branchId]);
+    expect(first.text).toBe("分支主题");
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("分支主题");
+    expect(editor.selectionStart).toBe(0);
+    expect(editor.selectionEnd).toBe(4);
+  });
+
   it("空格进入编辑，Enter 提交文本", () => {
     press(window, { key: " " });
     const editor = editorOf(harness.view);

@@ -39,6 +39,7 @@
 | --- | --- |
 | 新增子主题（自动填占位文字并全选） | `Tab` |
 | 新增同级主题（之后 / 之前） | `Enter` / `Shift+Enter` |
+| 插入父主题（把选中主题包一层） | `⌘Enter`（XMind 官方无记录，自定义） |
 | 编辑选中主题 | 双击，或 `Space` |
 | 编辑中换行 | `Shift+Enter`（软换行） |
 | 编辑中确认 | `Enter` |
@@ -111,7 +112,7 @@ npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例�
 ## 验证状态
 
 - `npx tsc --noEmit`：通过
-- `npm test`：66 项通过（文档模型 11、文件格式 11、布局与场景 9、jsdom 视图集成 21、插件入口 14）
+- `npm test`：67 项通过（文档模型 11、文件格式 11、布局与场景 9、jsdom 视图集成 22、插件入口 14）
 - `npm run smoke`：构建产物可加载，注册 1 个视图、3 条命令、1 个 ribbon、2 个事件
 - 与参考图的 1:1 像素比对（`docs/preview/preview-1x.png`，同文案样例 `docs/examples/style-parity.newmind.md`）：
   平均绝对差 3.49/255，差值 >30 的像素占 2.77%；非背景内容框参考图 (80,44)-(1077,613)、本插件 (79,43)-(1077,612)，
