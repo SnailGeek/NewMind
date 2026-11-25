@@ -13,6 +13,7 @@ import {
   type MeasureText,
 } from "../layout/layout-chart";
 import { NoteModal } from "./note-modal";
+import { debugLog } from "../debug-log";
 
 export const VIEW_TYPE_NEWMIND = "newmind-chart";
 
@@ -883,6 +884,13 @@ export class NewMindView extends TextFileView {
   }
 
   private onWindowKeydown(event: KeyboardEvent): void {
+    if (this.isActiveView() && !this.editingId) {
+      debugLog(
+        `key ${event.key} code=${event.code} mod=${event.metaKey || event.ctrlKey} shift=${event.shiftKey} ` +
+          `alt=${event.altKey} modal=${document.querySelector(".modal-container") !== null} ` +
+          `defaultPrevented=${event.defaultPrevented}`,
+      );
+    }
     if (this.editingId) return;
     if (!this.isActiveView()) return;
     if (document.querySelector(".modal-container") !== null) return;

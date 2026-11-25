@@ -2,6 +2,7 @@ import { MarkdownView, Notice, Plugin, TFile, normalizePath, type WorkspaceLeaf 
 import { createDocument, createNode } from "./model/document";
 import { serializeNewMindMarkdown } from "./model/file-format";
 import { NewMindView, VIEW_TYPE_NEWMIND } from "./view/newmind-view";
+import { debugLog, initDebugLog } from "./debug-log";
 
 const FRONTMATTER_MARKER = /^newmind[ \t]*:[ \t]*true[ \t]*$/m;
 
@@ -9,6 +10,8 @@ export default class NewMindPlugin extends Plugin {
   private switchingView = false;
 
   async onload(): Promise<void> {
+    initDebugLog(this.app);
+    debugLog(`plugin onload, version ${this.manifest.version}`);
     this.registerView(VIEW_TYPE_NEWMIND, (leaf) => new NewMindView(leaf));
 
     this.addRibbonIcon("git-fork", "新建 NewMind 逻辑图", () => {
@@ -108,15 +111,34 @@ export default class NewMindPlugin extends Plugin {
   }
 
   private async handleFileOpen(file: TFile | null): Promise<void> {
-    if (!file || file.extension !== "md") return;
-    if (this.switchingView) return;
+    if (!file) {
+      debugLog("file-open: null");
+      return;
+    }
+    if (file.extension !== "md") {
+      debugLog(`file-open: skip non-md ${file.path}`);
+      return;
+    }
+    if (this.switchingView) {
+      debugLog(`file-open: skip (switching) ${file.path}`);
+      return;
+    }
+    const leaves = this.app.workspace
+      .getLeavesOfType("markdown")
+      .map((leaf) => (leaf.view instanceof MarkdownView ? leaf.view.file?.path ?? "?" : leaf.view.getViewType()));
     const leaf = this.findMarkdownLeaf(file.path);
-    if (!leaf) return;
+    debugLog(`file-open: ${file.path} markdownLeaves=[${leaves.join(", ")}] leafFound=${leaf !== null}`);
     // 先占位再 await：否则两次快速 file-open 会同时通过守卫、各切一次视图。
     this.switchingView = true;
     try {
-      if (!(await this.hasChartMarker(file))) return;
+      const marked = await this.hasChartMarker(file);
+      debugLog(`file-open: marker=${marked} ${file.path}`);
+      if (!marked) return;
+      if (!leaf) return;
       await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
+      debugLog(`file-open: switched ${file.path}`);
+    } catch (error) {
+      debugLog(`file-open: error ${file.path} ${String(error)}`);
     } finally {
       this.switchingView = false;
     }

@@ -78,7 +78,7 @@ function createPlugin() {
       files.set(path, data);
       return new TFile(path);
     },
-    adapter: { exists: async () => false },
+    adapter: { exists: async () => false, append: async () => {} },
   };
 
   const app = { vault, workspace, metadataCache: { getFileCache: () => null } };

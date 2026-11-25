@@ -167,6 +167,7 @@ const app = {
     create: async () => new TFile("未命名逻辑图.md"),
     cachedRead: async () => "",
     read: async () => "",
+    adapter: { exists: async () => true, append: async () => {} },
   },
 };
 
