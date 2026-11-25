@@ -83,13 +83,15 @@ newmind: true
 ## 开发
 
 ```bash
-npm test        # 纯逻辑单测（文档模型、文件格式、布局、场景）
+npm test        # 纯逻辑单测 + jsdom 视图集成测试（含 obsidian 替身）
 npm run smoke   # 构建 + 用 obsidian 桩加载 main.js 做冒烟检查
 npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例图）
 ```
 
 - 架构：`src/model`（纯数据与命令）、`src/layout`（测量 + 递归布局）、
   `src/render`（纯数据 scene + SVG 绘制）、`src/view`（Obsidian 视图适配）。
+- `tests/support/obsidian-stub.ts` + `tests/support/dom-helpers.ts` 提供 obsidian 模块替身
+  和 Obsidian 的 HTMLElement 扩展，让 `NewMindView` 能在 jsdom 里跑完整的打开/编辑/保存流程。
 - 视觉常量（字号、间距、配色、圆角、线宽）集中在 `src/layout/layout-chart.ts`，
   与 [docs/style-reference.png](docs/style-reference.png) 一一对应。
 - 决策与探索记录在 [docs/wayfinder/MAP.md](docs/wayfinder/MAP.md)。
@@ -105,7 +107,7 @@ npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例�
 ## 验证状态
 
 - `npx tsc --noEmit`：通过
-- `npm test`：文档模型 / 文件格式 / 布局 / 场景 30 项通过
+- `npm test`：48 项通过（文档模型 11、文件格式 11、布局与场景 9、jsdom 里的视图集成 17）
 - `npm run smoke`：构建产物可加载，注册 1 个视图、3 条命令、1 个 ribbon、2 个事件
 - 浏览器渲染截图与 `docs/style-reference.png` 人工比对：结构、四色、字号、圆角、线宽、间距一致
 - 真实 Obsidian 交互验收：待用户确认（见 T10）

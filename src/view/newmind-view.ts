@@ -6,7 +6,7 @@ import { buildScene, type ChartScene } from "../render/scene";
 import { paintScene } from "../render/svg-painter";
 import {
   CANVAS_COLOR,
-  createCanvasTextMeasurer,
+  createTextMeasurer,
   layoutChart,
   type ChartLayout,
   type LayoutNode,
@@ -53,6 +53,8 @@ export class NewMindView extends TextFileView {
   private store: ChartStore | null = null;
   private layout: ChartLayout | null = null;
   private baseline = "";
+  /** 最近一次读到/写下的磁盘原文，用于判断文件是否被外部改动。 */
+  private diskText = "";
   private error: { message: string; detail: string } | null = null;
   private conflictDiskText: string | null = null;
   private viewport: Viewport = { scale: 1, x: 0, y: 0 };
@@ -81,7 +83,7 @@ export class NewMindView extends TextFileView {
   private hoverFrame = 0;
   private composing = false;
 
-  constructor(leaf: WorkspaceLeaf, measureText: MeasureText = createCanvasTextMeasurer()) {
+  constructor(leaf: WorkspaceLeaf, measureText: MeasureText = createTextMeasurer()) {
     super(leaf);
     this.measureText = measureText;
   }
@@ -204,6 +206,7 @@ export class NewMindView extends TextFileView {
     this.error = null;
     this.conflictDiskText = null;
     this.baseline = "";
+    this.diskText = "";
     this.editingId = null;
     this.hoveredId = null;
     this.viewport = { scale: 1, x: 0, y: 0 };
@@ -237,6 +240,7 @@ export class NewMindView extends TextFileView {
       const sameAsDisk = this.sameDocument(data, current);
       if (sameAsDisk) {
         this.baseline = current;
+        this.diskText = data;
         this.updateStatus();
         return;
       }
@@ -258,6 +262,7 @@ export class NewMindView extends TextFileView {
         this.requestSave();
       });
       this.baseline = serializeNewMindMarkdown(document);
+      this.diskText = data;
       this.error = null;
       this.conflictDiskText = null;
       this.showError(null);
@@ -268,6 +273,7 @@ export class NewMindView extends TextFileView {
       this.store = null;
       this.layout = null;
       this.baseline = data;
+      this.diskText = data;
       this.error = describeFormatError(error);
       this.showError(this.error);
       this.render();
@@ -292,7 +298,9 @@ export class NewMindView extends TextFileView {
     let conflicted = false;
     try {
       await this.app.vault.process(file, (diskText) => {
-        if (this.sameDocument(diskText, payload)) return payload;
+        // 磁盘必须仍逐字等于我们最近一次读到/写下的原文，否则视为外部修改。
+        // 只比语义会漏掉用户在 JSON 块外追加的文字，那种情况下覆盖就是静默丢数据。
+        if (diskText === this.diskText) return payload;
         conflicted = true;
         return diskText;
       });
@@ -311,6 +319,7 @@ export class NewMindView extends TextFileView {
     }
 
     this.baseline = payload;
+    this.diskText = payload;
     this.data = payload;
     this.updateStatus();
     if (clear) this.clear();
@@ -407,6 +416,7 @@ export class NewMindView extends TextFileView {
     try {
       await this.app.vault.process(file, () => payload);
       this.baseline = payload;
+      this.diskText = payload;
       this.data = payload;
       this.conflictDiskText = null;
       this.showBanner(null);

@@ -257,3 +257,29 @@ export function createCanvasTextMeasurer(): MeasureText {
     return context.measureText(text).width;
   };
 }
+
+/**
+ * 拿不到 canvas 2D 上下文时（无 GPU 的沙箱、部分 Wayland 环境、测试用 jsdom）
+ * 退回到按字符宽度估算，保证画布仍然可用，只是换行位置略保守。
+ */
+export function createFallbackTextMeasurer(): MeasureText {
+  return (text, style) => {
+    let width = 0;
+    for (const char of text) {
+      width += /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(
+        char,
+      )
+        ? style.fontSize
+        : style.fontSize * 0.6;
+    }
+    return width;
+  };
+}
+
+export function createTextMeasurer(): MeasureText {
+  try {
+    return createCanvasTextMeasurer();
+  } catch {
+    return createFallbackTextMeasurer();
+  }
+}

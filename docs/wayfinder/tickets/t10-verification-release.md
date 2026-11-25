@@ -19,3 +19,4 @@
 - 安装包：仓库根目录的 `main.js`、`manifest.json`、`styles.css`（约 38KB 打包产物），安装脚本 `tools/install-plugin.mjs` 已就位。
 - 已按用户批准安装到 `/Users/zero/Nutstore Files/知识库/.obsidian/plugins/newmind`。等待用户在 Obsidian 中重载并验收：新建/编辑/折叠/备注/撤销/重启恢复/源码视图/冲突提示。
 - 尚缺：真实 Obsidian 内的交互与视觉确认；确认后补 Resolution 并关闭本票。
+- 2026-11-25 21:35：补 jsdom 视图集成测试（`tests/view-integration.test.ts`，`tests/support/obsidian-stub.ts`），`npm test` 现 48 项通过。**测试抓到真实缺陷**：`save()` 原来拿磁盘文本与「待写 payload」比较来判断冲突，导致任何本地编辑都被误判为外部修改、永远存不下去；已改为逐字比较「最近一次读到的磁盘原文」与磁盘现状，并在冲突后提供显式覆盖/重新载入。顺带加了无 canvas 环境的文字测量回退，避免视图构造直接抛错。

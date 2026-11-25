@@ -1,0 +1,270 @@
+// @vitest-environment jsdom
+/**
+ * NewMindView 的集成测试：在 jsdom + obsidian 替身里跑真实的视图生命周期，
+ * 覆盖渲染、快捷键编辑、折叠、撤销、保存与冲突保护。
+ */
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { NewMindView } from "../src/view/newmind-view";
+import { parseNewMindMarkdown } from "../src/model/file-format";
+import { TFile } from "./support/obsidian-stub";
+import type { WorkspaceLeaf } from "obsidian";
+import type { TFile as ObsidianFile } from "obsidian";
+
+const EXAMPLE = readFileSync(path.resolve(process.cwd(), "docs/examples/classic-dark.newmind.md"), "utf8");
+
+type Harness = ReturnType<typeof createHarness>;
+
+function createHarness(diskText = EXAMPLE) {
+  const files = new Map<string, string>([["逻辑图.md", diskText]]);
+  const writes: string[] = [];
+  const notices: string[] = [];
+  const file = new TFile("逻辑图.md");
+
+  const vault = {
+    read: async (target: TFile) => files.get(target.path) ?? "",
+    cachedRead: async (target: TFile) => files.get(target.path) ?? "",
+    process: async (target: TFile, mutate: (text: string) => string) => {
+      const before = files.get(target.path) ?? "";
+      const next = mutate(before);
+      if (typeof next === "string" && next !== before) {
+        files.set(target.path, next);
+        writes.push(next);
+      }
+      return files.get(target.path) ?? "";
+    },
+    create: async () => file,
+    getAbstractFileByPath: () => null,
+    adapter: { exists: async () => false },
+  };
+
+  let view: NewMindView;
+  const workspace = {
+    on: () => ({ id: "event" }),
+    offref: () => {},
+    trigger: () => {},
+    getActiveViewOfType: () => view,
+    getLeavesOfType: () => [],
+    getMostRecentLeaf: () => null,
+    activeLeaf: null,
+    getLeaf: () => ({ setViewState: async () => {} }),
+  };
+  const app = {
+    vault,
+    workspace,
+    metadataCache: { getFileCache: () => ({ frontmatter: { newmind: true } }) },
+  };
+  const leaf = { app, view: null as unknown as NewMindView, setViewState: async () => {} };
+  view = new NewMindView(leaf as unknown as WorkspaceLeaf);
+  leaf.view = view;
+  view.file = file as unknown as ObsidianFile;
+
+  return { view, app, file, files, writes, notices };
+}
+
+function documentOf(view: NewMindView) {
+  return parseNewMindMarkdown(view.getViewData());
+}
+
+function press(target: EventTarget, init: KeyboardEventInit): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  target.dispatchEvent(event);
+  return event;
+}
+
+function nodes(view: NewMindView): Element[] {
+  return Array.from(view.containerEl.querySelectorAll("[data-node-id]:not([data-note-id]):not([data-collapse-id])"));
+}
+
+function editorOf(view: NewMindView): HTMLTextAreaElement {
+  return view.containerEl.querySelector("textarea.newmind-node-editor") as HTMLTextAreaElement;
+}
+
+let harness: Harness;
+
+beforeEach(async () => {
+  harness = createHarness();
+  await (harness.view as unknown as { onOpen(): Promise<void> }).onOpen();
+  harness.view.setViewData(EXAMPLE, true);
+});
+
+afterEach(() => {
+  harness?.view.unload();
+  document.body.replaceChildren();
+});
+
+describe("NewMindView 渲染", () => {
+  it("把示例文件画成九个主题并显示中心主题文字", () => {
+    expect(nodes(harness.view)).toHaveLength(9);
+    const texts = Array.from(harness.view.containerEl.querySelectorAll("text")).map((el) => el.textContent);
+    expect(texts).toContain("中心主题");
+    expect(texts).toContain("分支主题");
+    expect(texts).toContain("子主题");
+    expect(harness.view.containerEl.querySelector(".newmind-status")?.textContent).toBeTruthy();
+  });
+
+  it("缩放标签随视图缩放变化", () => {
+    const label = harness.view.containerEl.querySelector(".newmind-zoom-label");
+    expect(label?.textContent).toBe("100%");
+    press(window, { key: "=", metaKey: true });
+    expect(label?.textContent).toBe("110%");
+    press(window, { key: "0", metaKey: true });
+    expect(label?.textContent).not.toBe("100%");
+  });
+});
+
+describe("NewMindView 键盘编辑", () => {
+  it("Tab 给选中节点加子主题", () => {
+    press(window, { key: "Tab" });
+    expect(documentOf(harness.view).root.children).toHaveLength(5);
+  });
+
+  it("Enter 加同级并进入编辑，Shift+Enter 加在之前", () => {
+    press(window, { key: "ArrowDown" });
+    press(window, { key: "Enter" });
+    expect(documentOf(harness.view).root.children).toHaveLength(5);
+
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    press(editor, { key: "Escape" });
+    press(window, { key: "Enter", shiftKey: true });
+    expect(documentOf(harness.view).root.children).toHaveLength(6);
+  });
+
+  it("空格进入编辑，Enter 提交文本", () => {
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    editor.value = "改过的中心主题";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
+    expect(documentOf(harness.view).root.text).toBe("改过的中心主题");
+    expect(editor.hidden).toBe(true);
+  });
+
+  it("多行文本以软换行保存", () => {
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    editor.value = "第一行\n第二行";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
+    expect(documentOf(harness.view).root.text).toBe("第一行\n第二行");
+  });
+
+  it("Esc 放弃编辑不改数据", () => {
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    editor.value = "不该保存";
+    press(editor, { key: "Escape" });
+    expect(documentOf(harness.view).root.text).toBe("中心主题");
+  });
+
+  it("⌘/ 折叠后子节点不再绘制，再按一次恢复", () => {
+    press(window, { key: "ArrowRight" });
+    press(window, { key: "/", metaKey: true });
+    expect(nodes(harness.view)).toHaveLength(8);
+    expect(documentOf(harness.view).root.children[0]!.collapsed).toBe(true);
+    press(window, { key: "/", metaKey: true });
+    expect(nodes(harness.view)).toHaveLength(9);
+  });
+
+  it("⌘/ 折叠中心主题时只剩中心主题本身", () => {
+    press(window, { key: "/", metaKey: true });
+    expect(nodes(harness.view)).toHaveLength(1);
+    press(window, { key: "/", metaKey: true });
+    expect(nodes(harness.view)).toHaveLength(9);
+  });
+
+  it("⌘Z 撤销刚才的编辑，⇧⌘Z 重做", () => {
+    press(window, { key: "Tab" });
+    expect(documentOf(harness.view).root.children).toHaveLength(5);
+    press(editorOf(harness.view), { key: "Escape" });
+    press(window, { key: "z", metaKey: true });
+    expect(documentOf(harness.view).root.children).toHaveLength(4);
+    press(window, { key: "z", metaKey: true, shiftKey: true });
+    expect(documentOf(harness.view).root.children).toHaveLength(5);
+  });
+
+  it("Delete 删子树，Backspace 只删当前节点", () => {
+    press(window, { key: "ArrowRight" });
+    press(window, { key: "Backspace" });
+    const afterBackspace = documentOf(harness.view);
+    expect(afterBackspace.root.children).toHaveLength(4);
+    expect(afterBackspace.root.children[0]!.id).toBe("topic-1-1");
+
+    press(window, { key: "Delete" });
+    expect(documentOf(harness.view).root.children).toHaveLength(3);
+  });
+
+  it("方向键移动选中并在画布上画出选中框", () => {
+    press(window, { key: "ArrowRight" });
+    const outlined = Array.from(harness.view.containerEl.querySelectorAll("rect")).filter(
+      (el) => el.getAttribute("stroke") === "#FFFFFF",
+    );
+    expect(outlined.length).toBeGreaterThan(0);
+  });
+});
+
+describe("NewMindView 保存与冲突", () => {
+  it("保存写出规范的整个专用文件", async () => {
+    press(window, { key: "Tab" });
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(1);
+    expect(harness.writes[0]).toContain("newmind: true");
+    expect(parseNewMindMarkdown(harness.writes[0]!).root.children).toHaveLength(5);
+  });
+
+  it("磁盘被外部改动时拒绝覆盖并提示", async () => {
+    press(window, { key: "Tab" });
+    harness.files.set("逻辑图.md", harness.files.get("逻辑图.md")! + "\n外部改动");
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(0);
+    expect(harness.files.get("逻辑图.md")).toContain("外部改动");
+    expect(harness.view.containerEl.querySelector(".newmind-banner")?.textContent).toContain("磁盘上被修改");
+  });
+
+  it("没有改动时不产生写入", async () => {
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(0);
+  });
+
+  it("冲突后可以显式选择用画布内容覆盖磁盘", async () => {
+    press(window, { key: "Tab" });
+    harness.files.set("逻辑图.md", harness.files.get("逻辑图.md")! + "\n外部改动");
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(0);
+
+    const overwrite = Array.from(harness.view.containerEl.querySelectorAll("button")).find(
+      (button) => button.textContent === "用我的版本覆盖",
+    );
+    overwrite!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(harness.writes).toHaveLength(1);
+    expect(harness.files.get("逻辑图.md")).not.toContain("外部改动");
+    expect(parseNewMindMarkdown(harness.files.get("逻辑图.md")!).root.children).toHaveLength(5);
+  });
+
+  it("损坏文件只读报错，不写盘", async () => {
+    harness.view.setViewData("---\nnewmind: true\n---\n\n```json\n{ 坏掉的 }\n```\n", true);
+    expect(harness.view.containerEl.querySelector(".newmind-error")).not.toBeNull();
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(0);
+  });
+});
+
+describe("NewMindView 备注", () => {
+  it("⇧⌘N 打开备注弹窗，保存后写入 note", () => {
+    press(window, { key: "n", metaKey: true, shiftKey: true });
+    const modal = document.querySelector(".newmind-note-modal");
+    expect(modal).not.toBeNull();
+    const textarea = modal!.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = "备注内容";
+    const save = Array.from(modal!.querySelectorAll("button")).find(
+      (button) => button.textContent === "保存备注",
+    );
+    save!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(documentOf(harness.view).root.note).toBe("备注内容");
+  });
+});
