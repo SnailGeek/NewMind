@@ -86,6 +86,10 @@ let harness: Harness;
 beforeEach(async () => {
   harness = createHarness();
   await (harness.view as unknown as { onOpen(): Promise<void> }).onOpen();
+  // jsdom 不做布局，画布尺寸恒为 0；给一个固定尺寸，让缩放/适应/居中的几何路径可测。
+  const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+  Object.defineProperty(canvas, "clientWidth", { value: 900 });
+  Object.defineProperty(canvas, "clientHeight", { value: 600 });
   harness.view.setViewData(EXAMPLE, true);
 });
 
@@ -106,11 +110,24 @@ describe("NewMindView 渲染", () => {
 
   it("缩放标签随视图缩放变化", () => {
     const label = harness.view.containerEl.querySelector(".newmind-zoom-label");
-    expect(label?.textContent).toBe("100%");
+    expect(label?.textContent).toMatch(/^\d+%$/);
     press(window, { key: "=", metaKey: true });
-    expect(label?.textContent).toBe("110%");
-    press(window, { key: "0", metaKey: true });
-    expect(label?.textContent).not.toBe("100%");
+    const zoomedIn = Number(label!.textContent!.replace("%", ""));
+    press(window, { key: "-", metaKey: true });
+    const zoomedOut = Number(label!.textContent!.replace("%", ""));
+    expect(zoomedOut).toBeLessThan(zoomedIn);
+  });
+
+  it("⌘0 回到实际大小，⇧⌘0 适应画布", () => {
+    const label = harness.view.containerEl.querySelector(".newmind-zoom-label");
+    const scaleOf = () => Number(label!.textContent!.replace("%", ""));
+
+    press(window, { key: "0", code: "Digit0", metaKey: true });
+    expect(scaleOf()).toBe(100);
+
+    press(window, { key: ")", code: "Digit0", metaKey: true, shiftKey: true });
+    expect(scaleOf()).toBeLessThan(100);
+    expect(scaleOf()).toBeGreaterThan(0);
   });
 });
 

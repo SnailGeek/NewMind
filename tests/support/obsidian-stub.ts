@@ -59,13 +59,14 @@ export class TFile {
   path: string;
   name: string;
   basename: string;
-  extension = "md";
+  extension: string;
   stat = { ctime: 0, mtime: 0, size: 0 };
 
   constructor(path = "未命名.md") {
     this.path = path;
     this.name = path.split("/").pop() ?? path;
     this.basename = this.name.replace(/\.[^.]+$/, "");
+    this.extension = this.name.includes(".") ? this.name.slice(this.name.lastIndexOf(".") + 1) : "";
   }
 }
 
@@ -276,9 +277,27 @@ export const Platform = { isMacOS: true, isDesktop: true, isMobile: false };
 export class Plugin extends Component {
   app: App;
   manifest = { id: "newmind", version: "0.1.0" };
+  views: Array<{ type: string; creator: (leaf: unknown) => unknown }> = [];
+  commands: Array<Record<string, unknown>> = [];
+  ribbonIcons: Array<{ icon: string; title: string; callback: () => void }> = [];
 
-  constructor(app: App) {
+  constructor(app: App, manifest?: { version?: string }) {
     super();
     this.app = app;
+    if (manifest?.version) this.manifest.version = manifest.version;
+  }
+
+  registerView(type: string, creator: (leaf: unknown) => unknown): void {
+    this.views.push({ type, creator });
+  }
+
+  addRibbonIcon(icon: string, title: string, callback: () => void): HTMLElement {
+    this.ribbonIcons.push({ icon, title, callback });
+    return document.createElement("div");
+  }
+
+  addCommand(command: Record<string, unknown>): Record<string, unknown> {
+    this.commands.push(command);
+    return command;
   }
 }

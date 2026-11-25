@@ -79,9 +79,10 @@ export default class NewMindPlugin extends Plugin {
     if (this.switchingView) return;
     const leaf = this.findMarkdownLeaf(file.path);
     if (!leaf) return;
-    if (!(await this.hasChartMarker(file))) return;
+    // 先占位再 await：否则两次快速 file-open 会同时通过守卫、各切一次视图。
     this.switchingView = true;
     try {
+      if (!(await this.hasChartMarker(file))) return;
       await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
     } finally {
       this.switchingView = false;
@@ -102,7 +103,8 @@ export default class NewMindPlugin extends Plugin {
 
   private async hasChartMarker(file: TFile): Promise<boolean> {
     const cached = this.app.metadataCache.getFileCache(file)?.frontmatter;
-    if (cached && cached["newmind"] === true) return true;
+    // frontmatter 已被索引时直接信任：这样普通笔记打开时不需要读文件内容。
+    if (cached !== undefined) return cached["newmind"] === true;
     try {
       const text = await this.app.vault.cachedRead(file);
       const frontmatter = text.split("---")[1];

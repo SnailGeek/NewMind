@@ -129,7 +129,7 @@ export class NewMindView extends TextFileView {
     addTool("zoom-out", "缩小（⌘−）", () => this.zoomBy(0.9));
     this.zoomLabelEl = toolbar.createSpan({ cls: "newmind-zoom-label", text: "100%" });
     addTool("zoom-in", "放大（⌘=）", () => this.zoomBy(1.1));
-    addTool("maximize", "适应画布", () => this.fit());
+    addTool("maximize", "适应画布（⇧⌘0）", () => this.fit());
     addTool("crosshair", "回到中心主题（⌘R）", () => this.centerRoot());
     this.noteButton = addTool("sticky-note", "编辑备注（⇧⌘N）", () => this.openNote());
 
@@ -642,6 +642,26 @@ export class NewMindView extends TextFileView {
     this.render();
   }
 
+  private actualSize(): void {
+    if (this.editingId) this.commitEdit();
+    const canvas = this.canvasEl;
+    const layout = this.layout;
+    if (!canvas || !layout || !this.store) return;
+    const state = this.store.getState();
+    const node = layout.nodeById.get(state.selectedId) ?? layout.nodeById.get(state.document.root.id);
+    const width = canvas.clientWidth;
+    const height = canvas.clientHeight;
+    if (width === 0 || height === 0) return;
+    this.viewport = node
+      ? {
+          scale: 1,
+          x: width / 2 - (node.x + node.width / 2),
+          y: height / 2 - (node.y + node.height / 2),
+        }
+      : { scale: 1, x: 0, y: 0 };
+    this.render();
+  }
+
   private fit(): void {
     if (this.editingId) this.commitEdit();
     this.fitViewport();
@@ -914,10 +934,12 @@ export class NewMindView extends TextFileView {
         this.zoomBy(0.9);
         return;
       }
-      if (key === "0") {
+      if (key === "0" || key === ")" || event.code === "Digit0") {
         event.preventDefault();
         event.stopPropagation();
-        this.fit();
+        // XMind 的 ⌘0 是「实际大小」(100%)；「适应画布」官方没有快捷键，这里给 ⇧⌘0。
+        if (event.shiftKey) this.fit();
+        else this.actualSize();
         return;
       }
       return;
