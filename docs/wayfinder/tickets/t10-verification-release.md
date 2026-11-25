@@ -12,3 +12,10 @@
 ## Resolution
 
 （待完整验证后填写）
+
+## Progress
+
+- 2026-11-25 21:2x：`npx tsc --noEmit` 通过；`npm test` 30 项通过；`npm run smoke` 通过（1 视图 / 3 命令 / 1 ribbon / 2 事件）；`npm run preview` 生成 `docs/preview/preview.png` 并与 `docs/style-reference.png` 人工比对一致。
+- 安装包：仓库根目录的 `main.js`、`manifest.json`、`styles.css`（约 38KB 打包产物），安装脚本 `tools/install-plugin.mjs` 已就位。
+- 已按用户批准安装到 `/Users/zero/Nutstore Files/知识库/.obsidian/plugins/newmind`。等待用户在 Obsidian 中重载并验收：新建/编辑/折叠/备注/撤销/重启恢复/源码视图/冲突提示。
+- 尚缺：真实 Obsidian 内的交互与视觉确认；确认后补 Resolution 并关闭本票。
