@@ -28,8 +28,11 @@
 - [T1 · XMind macOS 默认快捷键清单](tickets/t1-xmind-macos-hotkeys.md)：官方快捷键已收齐（Tab / Return / Delete / ⌘Z / ⌘+/ 折叠 toggle / ⇧⌘N 备注 / ⌘R 回中心等）；方向键导航、适应画布、平移无官方记录，自行定义。详见 [研究文件](../research/xmind-macos-hotkeys.md)。
 - [T2 · XMind 经典深色样式常量](tickets/t2-xmind-classic-dark-style.md)：基准图的画布、前四色、三级字号、几何间距和连接线已完成像素实测；实测值与推测值分记。第 5 个以后配色及折叠控件转入 T4 采集。详见 [研究文件](../research/xmind-classic-dark-style.md)。
 - [T3 · NewMind 文件格式草案](tickets/t3-file-format-prototype.md)：用户确认 `version + root`、稳定 ID、顺序派生色、节点内备注与折叠态；严格校验防止静默数据丢失，未来富文本须升版本。详见 [文件格式 v1](../file-format-v1.md)。
-- [T5 · Obsidian 自定义图视图与持久化 API](tickets/t5-obsidian-view-api.md)：采用 `TextFileView` + 标记检测 + `Vault.process` 原子冲突保护；不按扩展劫持普通 Markdown。详见 [研究文件](../research/obsidian-view-api.md)。
+- [T5 · Obsidian 自定义图视图与持久化 API](tickets/t5-obsidian-view-api.md)：采用 `TextFileView` + 标记检测 + `Vault.process` 冲突保护；不按扩展劫持普通 Markdown。详见 [研究文件](../research/obsidian-custom-view-api.md)。
 - [T6 · 文档模型与文件格式实现](tickets/t6-document-model.md)：严格解析/序列化、树命令和撤销重做已完成；21 项纯模块测试及 TypeScript 检查通过。
+- [T7 · Obsidian 插件骨架与文件视图](tickets/t7-obsidian-integration.md)：`TextFileView` + `Vault.process` 语义比较保存；只有带 `newmind: true` 标记的文件才自动切换视图，普通 Markdown 不被劫持；冲突/坏文件只读不写坏。普通 Markdown 内容不在插件控制范围，专用文件整体由插件重建。
+- [T8 · SVG 向右布局与经典深色绘制](tickets/t8-svg-layout-style.md)：布局与绘制拆成纯布局 + 纯 scene + 无 Obsidian 依赖的 SVG painter；示例图几何与 `docs/style-reference.png` 对齐，视觉比对通过（未做像素级 diff，第 5+ 分支为四色循环）。
+- [T9 · 图编辑、备注与画布交互](tickets/t9-chart-interactions.md)：快捷键按 T1 的 v1 子集落地，画布快捷键统一 `preventDefault` + `stopPropagation` 且仅在活跃视图响应；`Backspace` 只删当前节点（子节点提升），`Delete` 删整棵子树。
 
 ## Not yet specified
 

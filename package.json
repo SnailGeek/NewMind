@@ -8,7 +8,10 @@
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "smoke": "npm run build && node tools/smoke-bundle.mjs",
+    "preview": "node tools/preview-build.mjs && node tools/screenshot-preview.mjs",
+    "install:plugin": "node tools/install-plugin.mjs"
   },
   "keywords": [
     "obsidian",

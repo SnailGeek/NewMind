@@ -1,7 +1,7 @@
 # T7 · Obsidian 插件骨架与文件视图
 
-- 状态：open
-- 认领：未认领
+- 状态：closed
+- 认领：lead
 - 类型：wayfinder:task（AFK，执行已确认决策）
 - 阻塞：T5、T6
 
@@ -11,4 +11,4 @@
 
 ## Resolution
 
-（待实现并验证后填写）
+已实现 `src/main.ts`、`src/view/newmind-view.ts`、`manifest.json`、`styles.css` 与 `esbuild.config.mjs`。视图基于 `TextFileView`：`getViewData` 规范序列化整个专用文件，`save()` 用 `Vault.process` 比较磁盘文本与基线，冲突时保留磁盘内容并回滚内存、显示 banner（可覆盖 / 重新载入），不静默写坏文件。自动打开只在 frontmatter `newmind: true` 命中时把**当前显示该文件的 Markdown 叶子**换成图视图（`findMarkdownLeaf`，优先最近叶子），不使用 `registerExtensions(['md'])`，普通 Markdown 不受影响；`switchingView` 防重入。命令面板 3 条命令 + ribbon + 文件右键菜单；启动 `onLayoutReady` 补检活动文件。坏文件与高版本文件只读展示错误面板，不写盘。

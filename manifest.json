@@ -1,0 +1,10 @@
+{
+  "id": "newmind",
+  "name": "NewMind",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "以 XMind 经典深色风格绘制逻辑图的 Obsidian 插件。",
+  "author": "zero",
+  "authorUrl": "",
+  "isDesktopOnly": true
+}

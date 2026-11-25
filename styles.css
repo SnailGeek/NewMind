@@ -1,0 +1,239 @@
+/* NewMind —— XMind 经典深色逻辑图 */
+
+.newmind-view-content {
+  padding: 0;
+  overflow: hidden;
+}
+
+.newmind-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0d0d0d;
+  color: #e8e8e8;
+  font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.newmind-toolbar {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(0, 0, 0, 0.32);
+}
+
+.newmind-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #d8d8d8;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.newmind-tool:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.newmind-tool:disabled {
+  opacity: 0.32;
+  cursor: default;
+  background: transparent;
+}
+
+.newmind-tool svg {
+  width: 16px;
+  height: 16px;
+}
+
+.newmind-zoom-label {
+  min-width: 44px;
+  text-align: center;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #8c8c8c;
+  user-select: none;
+}
+
+.newmind-status {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+  color: #8c8c8c;
+  user-select: none;
+}
+
+.newmind-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  touch-action: none;
+  cursor: default;
+}
+
+.newmind-canvas-wrap:focus-visible {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.newmind-canvas-wrap.is-panning {
+  cursor: grabbing;
+}
+
+.newmind-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+
+.newmind-svg .newmind-node {
+  cursor: pointer;
+}
+
+.newmind-svg .newmind-badge-hit {
+  cursor: pointer;
+}
+
+.newmind-node-editor {
+  position: absolute;
+  z-index: 2;
+  display: block;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 16px;
+  outline: none;
+  background: transparent;
+  box-shadow: 0 0 0 2px #ffffff;
+  resize: none;
+  overflow: hidden;
+  text-align: center;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.newmind-node-editor[hidden] {
+  display: none;
+}
+
+.newmind-banner {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  z-index: 4;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  max-width: min(720px, calc(100% - 32px));
+  padding: 8px 12px;
+  border: 1px solid rgba(242, 184, 4, 0.45);
+  border-radius: 8px;
+  background: #2a2410;
+  color: #f5e6b8;
+  font-size: 12px;
+  transform: translateX(-50%);
+}
+
+.newmind-banner[hidden] {
+  display: none;
+}
+
+.newmind-banner-text {
+  line-height: 1.5;
+}
+
+.newmind-banner-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.newmind-banner-button {
+  padding: 4px 8px;
+  border: 1px solid rgba(245, 230, 184, 0.3);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.newmind-banner-button:hover {
+  background: rgba(245, 230, 184, 0.12);
+}
+
+.newmind-error {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 5;
+  width: min(560px, calc(100% - 48px));
+  padding: 20px 24px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  background: #1a1a1a;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+  transform: translate(-50%, -50%);
+}
+
+.newmind-error[hidden] {
+  display: none;
+}
+
+.newmind-error h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.newmind-error-message {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #f2b804;
+}
+
+.newmind-error-detail,
+.newmind-error-hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #9a9a9a;
+}
+
+.newmind-error-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.newmind-error-actions button {
+  padding: 5px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 6px;
+  background: #262626;
+  color: #e8e8e8;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.newmind-error-actions button:hover {
+  background: #333333;
+}

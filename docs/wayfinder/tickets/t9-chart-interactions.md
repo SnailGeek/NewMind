@@ -1,7 +1,7 @@
 # T9 · 图编辑、备注与画布交互
 
-- 状态：open
-- 认领：未认领
+- 状态：closed
+- 认领：lead
 - 类型：wayfinder:task（HITL，需要 macOS 交互验收）
 - 阻塞：T7、T8
 
@@ -11,4 +11,4 @@
 
 ## Resolution
 
-（待实现并交互验收后填写）
+已接通 `NewMindView` 交互：单选与方向键导航、`Tab` 子节点、`Enter`/`Shift+Enter` 同级（后/前）、`Delete` 删子树、`Backspace` 只删当前节点并提升子节点、双击与 `Space` 编辑、编辑中 `Enter` 确认 / `Shift+Enter` 软换行 / `Esc` 放弃、`⌘Z`/`⇧⌘Z`、`⌘/` 折叠与 `⇧⌘/` 全部折叠、`⇧⌘N` 备注弹窗、`⌥↑↓` 调序、`⌘=`/`⌘-`/`⌘0` 与 `⌘`+滚轮缩放、`⌘R` 回中心、空白拖拽平移。所有画布快捷键在 `preventDefault` 后 `stopPropagation`，且仅在活跃视图、非编辑态、无 `modal-container` 时响应；IME composition 期间不提交。macOS 交互验收留待 T10。
