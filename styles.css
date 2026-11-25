@@ -237,3 +237,45 @@
 .newmind-error-actions button:hover {
   background: #333333;
 }
+
+/* 备注弹窗：用 Obsidian 原生变量，浅色/深色主题都不违和。 */
+.newmind-note-modal .newmind-note-hint {
+  margin: 0 0 10px;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  line-height: 1.5;
+}
+
+.newmind-note-modal .newmind-note-input {
+  width: 100%;
+  min-height: 170px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-family: var(--font-interface);
+  font-size: var(--font-ui-medium);
+  line-height: 1.6;
+  resize: vertical;
+}
+
+.newmind-note-modal .newmind-note-input:focus {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 2px var(--background-modifier-border-focus);
+  outline: none;
+}
+
+.newmind-note-modal .newmind-note-actions {
+  margin-top: 12px;
+}
+
+.newmind-note-modal .newmind-note-actions .setting-item-info {
+  display: none;
+}
+
+.newmind-note-modal .newmind-note-actions .setting-item-control {
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}

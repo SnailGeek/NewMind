@@ -174,6 +174,11 @@ describe("NewMindView 与 Obsidian 全局快捷键抢事件", () => {
     expect(first.children.map(child => child.id)).toEqual([branchId]);
   });
 
+  it("⌥⌘N 打开备注弹窗（按 code 判定，兼容 macOS 死键）", () => {
+    press(window, { key: "˜", code: "KeyN", metaKey: true, altKey: true });
+    expect(document.querySelector(".modal-container")).not.toBeNull();
+  });
+
   it("⇧⌘N 不再由 DOM 抢，交给 Obsidian 快捷键系统（命令带默认热键）", () => {
     press(window, { key: "ArrowRight" });
     const event = withObsidianSwallowing(() => press(window, { key: "N", metaKey: true, shiftKey: true }));

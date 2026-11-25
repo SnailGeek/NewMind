@@ -13,7 +13,6 @@ import {
   type MeasureText,
 } from "../layout/layout-chart";
 import { NoteModal } from "./note-modal";
-import { debugLog } from "../debug-log";
 
 export const VIEW_TYPE_NEWMIND = "newmind-chart";
 
@@ -593,7 +592,6 @@ export class NewMindView extends TextFileView {
   }
 
   openNote(): void {
-    debugLog("openNote");
     const store = this.store;
     if (!store) return;
     const id = store.getState().selectedId;
@@ -885,13 +883,6 @@ export class NewMindView extends TextFileView {
   }
 
   private onWindowKeydown(event: KeyboardEvent): void {
-    if (this.isActiveView() && !this.editingId) {
-      debugLog(
-        `key ${event.key} code=${event.code} mod=${event.metaKey || event.ctrlKey} shift=${event.shiftKey} ` +
-          `alt=${event.altKey} modal=${document.querySelector(".modal-container") !== null} ` +
-          `defaultPrevented=${event.defaultPrevented}`,
-      );
-    }
     if (this.editingId) return;
     if (!this.isActiveView()) return;
     if (document.querySelector(".modal-container") !== null) return;
@@ -921,6 +912,14 @@ export class NewMindView extends TextFileView {
         event.preventDefault();
         event.stopPropagation();
         this.runCommand(event.shiftKey ? { type: "toggle-all-collapse" } : { type: "toggle-collapse" });
+        return;
+      }
+      if (event.altKey && event.code === "KeyN") {
+        // ⇧⌘N 被 Obsidian 的「新建笔记」独占（它在更早的捕获阶段就执行完了），所以备注改绑 ⌥⌘N。
+        // 用 code 判定：macOS 上 ⌥N 会输入死键 ˜，event.key 拿不到 "n"。
+        event.preventDefault();
+        event.stopPropagation();
+        this.openNote();
         return;
       }
       if (key === "Enter") {

@@ -11,6 +11,12 @@ import { NewMindView as NewMindViewClass } from "../src/view/newmind-view";
 
 type Handler = (...args: unknown[]) => unknown;
 
+/** 让处理器里的 await / 定时器有机会跑完。 */
+async function harvest(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 type FakeLeaf = {
   app: unknown;
   file: TFile | null;
@@ -67,7 +73,7 @@ function createPlugin() {
   };
 
   let currentFile: TFile | null = null;
-  let activeLeaf: { view: unknown } | null = null;
+  let activeLeaf: { view: unknown; setViewState: ReturnType<typeof vi.fn> } | null = null;
   let activeViewType: unknown = null;
   let activeNewMindView: NewMindView | null = null;
   const markdownLeaves: FakeLeaf[] = [];
@@ -111,8 +117,16 @@ function createPlugin() {
     setCurrentFile(file: TFile | null) {
       currentFile = file;
     },
-    setActiveLeafView(view: unknown) {
-      activeLeaf = view ? { view } : null;
+    /** 传 FakeLeaf 就是那个叶子；传视图对象就包一层（只关心 .view 的测试用）。 */
+    setActiveLeafView(viewOrLeaf: unknown) {
+      if (!viewOrLeaf) {
+        activeLeaf = null;
+        return;
+      }
+      const candidate = viewOrLeaf as { view?: unknown; setViewState?: unknown };
+      activeLeaf = candidate.setViewState
+        ? (viewOrLeaf as { view: unknown; setViewState: ReturnType<typeof vi.fn> })
+        : { view: viewOrLeaf, setViewState: vi.fn(async () => {}) };
     },
     setActiveView(type: unknown, view: NewMindView | null) {
       activeViewType = type;
@@ -190,8 +204,44 @@ describe("file-open 自动切换", () => {
     });
   });
 
-  it("备注命令带默认热键 ⇧⌘N，冲突交给 Obsidian 设置仲裁", () => {
-    expect(harness.command("edit-note")?.hotkeys).toEqual([{ modifiers: ["Mod", "Shift"], key: "N" }]);
+  it("切换后 Obsidian 补发的 layout-change 不会重复切视图", async () => {
+    const file = new TFile("笔记/图.md");
+    harness.files.set(file.path, "---\nnewmind: true\n---\n\n```json\n{}\n```\n");
+    const leaf = harness.markdownLeaf(file.path);
+    harness.markdownLeaves.push(leaf);
+
+    await harness.emit("file-open", file);
+    expect(leaf.setViewState).toHaveBeenCalledTimes(1);
+
+    harness.setActiveLeafView(leaf);
+    await harness.emit("layout-change");
+    await harvest();
+    expect(leaf.setViewState).toHaveBeenCalledTimes(1);
+  });
+
+  it("file-open 时等不到叶子，layout-change 兜底把活跃叶子切成图视图", async () => {
+    const file = new TFile("笔记/延迟出现.md");
+    harness.files.set(file.path, "---\nnewmind: true\n---\n\n```json\n{}\n```\n");
+    const leaf = harness.markdownLeaf(file.path);
+
+    await harness.emit("file-open", file);
+    await new Promise((resolve) => setTimeout(resolve, 600)); // 等轮询窗口走完
+    expect(leaf.setViewState).not.toHaveBeenCalled();
+
+    harness.markdownLeaves.push(leaf);
+    harness.setActiveLeafView(leaf);
+    await harness.emit("layout-change");
+    await harvest();
+
+    expect(leaf.setViewState).toHaveBeenCalledWith({
+      type: "newmind-chart",
+      state: { file: file.path },
+      active: true,
+    });
+  });
+
+  it("备注命令不带默认热键（⇧⌘N 属于 Obsidian 新建笔记，画布改绑 ⌥⌘N）", () => {
+    expect(harness.command("edit-note")?.hotkeys).toBeUndefined();
   });
 
   it("普通 Markdown 不被劫持；已索引 frontmatter 时连文件内容都不读", async () => {

@@ -2,16 +2,19 @@ import { MarkdownView, Notice, Plugin, TFile, normalizePath, type WorkspaceLeaf 
 import { createDocument, createNode } from "./model/document";
 import { serializeNewMindMarkdown } from "./model/file-format";
 import { NewMindView, VIEW_TYPE_NEWMIND } from "./view/newmind-view";
-import { debugLog, initDebugLog } from "./debug-log";
 
 const FRONTMATTER_MARKER = /^newmind[ \t]*:[ \t]*true[ \t]*$/m;
 
 export default class NewMindPlugin extends Plugin {
   private switchingView = false;
+  /** 用户显式要求看 Markdown 源码时，别让自动切换把他踢回图视图。 */
+  private suppressedPath: string | null = null;
+  /** 刚切过的文件：Obsidian 之后还会补发 layout-change，别再切一次，否则会多开一个标签页。 */
+  private recentSwitch: { path: string; at: number } | null = null;
+  /** 正在切换时又来了 layout-change：等这次切完再补扫一次，别把请求丢掉。 */
+  private pendingRescan = false;
 
   async onload(): Promise<void> {
-    initDebugLog(this.app);
-    debugLog(`plugin onload, version ${this.manifest.version}`);
     this.registerView(VIEW_TYPE_NEWMIND, (leaf) => new NewMindView(leaf));
 
     this.addRibbonIcon("git-fork", "新建 NewMind 逻辑图", () => {
@@ -51,14 +54,12 @@ export default class NewMindPlugin extends Plugin {
     this.addCommand({
       id: "edit-note",
       name: "编辑选中主题的备注",
-      // ⇧⌘N 与 Obsidian 的"新建笔记"撞车。交给 Obsidian 的快捷键系统仲裁：
-      // 冲突会出现在「设置 → 快捷键」里，用户可以让任意一方让路，而不是我们在 DOM 里硬抢。
-      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "N" }],
+      // ⇧⌘N 被 Obsidian 的「新建笔记」占了，而且它在更早的捕获阶段就执行完，抢不回来。
+      // 画布上的备注改绑 ⌥⌘N（见 NewMindView.onWindowKeydown）；命令本身不设默认键，用户可自行分配。
       checkCallback: (checking) => {
         const view = this.activeChartView();
         if (!view) return false;
         if (!checking) {
-          debugLog("command: edit-note");
           view.openNote();
         }
         return true;
@@ -72,7 +73,6 @@ export default class NewMindPlugin extends Plugin {
         const view = this.activeChartView();
         if (!view) return false;
         if (!checking) {
-          debugLog("command: toggle-collapse");
           view.runCommand({ type: "toggle-collapse" });
         }
         return true;
@@ -86,7 +86,6 @@ export default class NewMindPlugin extends Plugin {
         const view = this.activeChartView();
         if (!view) return false;
         if (!checking) {
-          debugLog("command: insert-parent");
           view.runCommand({ type: "insert-parent" });
         }
         return true;
@@ -96,6 +95,19 @@ export default class NewMindPlugin extends Plugin {
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         void this.handleFileOpen(file);
+      }),
+    );
+
+    // 新标签页的视图是延迟创建的：file-open 到达时叶子可能还是空的/旧的，
+    // 布局真正换好之后不会再发 file-open，所以这里再补一刀。
+    this.registerEvent(
+      this.app.workspace.on("layout-change", () => {
+        void this.switchActiveLeafIfChart();
+      }),
+    );
+    this.registerEvent(
+      this.app.workspace.on("active-leaf-change", () => {
+        void this.switchActiveLeafIfChart();
       }),
     );
 
@@ -130,32 +142,37 @@ export default class NewMindPlugin extends Plugin {
 
   private async handleFileOpen(file: TFile | null): Promise<void> {
     if (!file) {
-      debugLog("file-open: null");
       return;
     }
     if (file.extension !== "md") {
-      debugLog(`file-open: skip non-md ${file.path}`);
       return;
     }
     if (this.switchingView) {
-      debugLog(`file-open: skip (switching) ${file.path}`);
       return;
     }
     // 先占位再 await：否则两次快速 file-open 会同时通过守卫、各切一次视图。
     this.switchingView = true;
     try {
       const marked = await this.hasChartMarker(file);
-      debugLog(`file-open: marker=${marked} ${file.path}`);
       if (!marked) return;
+      if (file.path === this.suppressedPath) return;
       const leaf = await this.waitForMarkdownLeaf(file.path);
-      debugLog(`file-open: leaf after wait=${leaf !== null} ${file.path}`);
-      if (!leaf) return;
+      if (!leaf) {
+        // 叶子还没建出来：先让「活跃叶子」这条路径兜底，布局变了会再触发一次。
+        this.switchingView = false;
+        await this.switchActiveLeafIfChart();
+        return;
+      }
+      this.recentSwitch = { path: file.path, at: Date.now() };
       await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
-      debugLog(`file-open: switched ${file.path}`);
-    } catch (error) {
-      debugLog(`file-open: error ${file.path} ${String(error)}`);
+    } catch {
+      // 切换失败就留在源码视图，不打断用户。
     } finally {
       this.switchingView = false;
+      if (this.pendingRescan) {
+        this.pendingRescan = false;
+        void this.switchActiveLeafIfChart();
+      }
     }
   }
 
@@ -206,7 +223,40 @@ export default class NewMindPlugin extends Plugin {
   private async openAsMarkdown(view: NewMindView): Promise<void> {
     const file = view.file;
     if (!file) return;
+    this.suppressedPath = file.path;
     await view.leaf.setViewState({ type: "markdown", state: { file: file.path }, active: true });
+  }
+
+  /** 幂等：只要当前活跃叶子显示的是带标记的 Markdown，就把它换成图视图。 */
+  private async switchActiveLeafIfChart(): Promise<void> {
+    if (this.switchingView) {
+      this.pendingRescan = true;
+      return;
+    }
+    const leaf = this.app.workspace.activeLeaf;
+    const view = leaf?.view;
+    if (!view || view instanceof NewMindView) return;
+    const file = (view as { file?: TFile | null }).file ?? null;
+    if (!file || file.extension !== "md") return;
+    if (this.suppressedPath === file.path) return;
+    const recent = this.recentSwitch;
+    if (recent && recent.path === file.path && Date.now() - recent.at < 2000) return;
+    // 先占位再 await：判定标记要读文件，这期间来的 layout-change 排队等这次切完。
+    this.switchingView = true;
+    try {
+      if (!(await this.hasChartMarker(file))) return;
+      if (this.suppressedPath === file.path) return;
+      this.recentSwitch = { path: file.path, at: Date.now() };
+      await leaf!.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
+    } catch {
+      // 切换失败就留在源码视图。
+    } finally {
+      this.switchingView = false;
+      if (this.pendingRescan) {
+        this.pendingRescan = false;
+        void this.switchActiveLeafIfChart();
+      }
+    }
   }
 
   private async createChart(): Promise<void> {
