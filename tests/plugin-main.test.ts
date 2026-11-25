@@ -61,10 +61,13 @@ function createPlugin() {
     detachLeavesOfType: (type: string) => {
       detached.push(type);
     },
-    activeLeaf: null,
+    get activeLeaf() {
+      return activeLeaf;
+    },
   };
 
   let currentFile: TFile | null = null;
+  let activeLeaf: { view: unknown } | null = null;
   let activeViewType: unknown = null;
   let activeNewMindView: NewMindView | null = null;
   const markdownLeaves: FakeLeaf[] = [];
@@ -107,6 +110,9 @@ function createPlugin() {
     layoutReady,
     setCurrentFile(file: TFile | null) {
       currentFile = file;
+    },
+    setActiveLeafView(view: unknown) {
+      activeLeaf = view ? { view } : null;
     },
     setActiveView(type: unknown, view: NewMindView | null) {
       activeViewType = type;
@@ -162,6 +168,30 @@ describe("file-open 自动切换", () => {
       state: { file: file.path },
       active: true,
     });
+  });
+
+  it("file-open 时目标叶子还没创建，等它就绪后仍然切视图", async () => {
+    const file = new TFile("笔记/延迟创建.md");
+    harness.files.set(file.path, "---\nnewmind: true\n---\n\n```json\n{}\n```\n");
+    const leaf = harness.markdownLeaf(file.path);
+    // 真机日志里就是这个顺序：file-open 先到，Markdown 叶子随后才被创建。
+    setTimeout(() => {
+      harness.markdownLeaves.push(leaf);
+    }, 100);
+
+    await harness.emit("file-open", file);
+    // file-open 的处理器是 fire-and-forget，内部还要轮询等叶子，所以这里等轮询结束。
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(leaf.setViewState).toHaveBeenCalledWith({
+      type: "newmind-chart",
+      state: { file: file.path },
+      active: true,
+    });
+  });
+
+  it("备注命令带默认热键 ⇧⌘N，冲突交给 Obsidian 设置仲裁", () => {
+    expect(harness.command("edit-note")?.hotkeys).toEqual([{ modifiers: ["Mod", "Shift"], key: "N" }]);
   });
 
   it("普通 Markdown 不被劫持；已索引 frontmatter 时连文件内容都不读", async () => {
@@ -291,8 +321,11 @@ describe("命令的可用性判断", () => {
   it("open-as-markdown 只在逻辑图视图中可用", () => {
     const command = harness.command("open-as-markdown") as { checkCallback: (checking: boolean) => boolean };
     expect(command.checkCallback(true)).toBe(false);
-    const view = { file: new TFile("笔记/图.md"), leaf: { setViewState: vi.fn() } };
-    harness.setActiveView(NewMindViewClass, view as never);
+    // activeChartView 用 instanceof 判定，所以这里要真的挂到 NewMindView 原型上。
+    const view = Object.create(NewMindViewClass.prototype) as { file: TFile; leaf: { setViewState: () => void } };
+    view.file = new TFile("笔记/图.md");
+    view.leaf = { setViewState: () => {} };
+    harness.setActiveLeafView(view);
     expect(command.checkCallback(true)).toBe(true);
   });
 });

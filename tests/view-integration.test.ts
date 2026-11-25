@@ -39,15 +39,19 @@ function createHarness(diskText = EXAMPLE) {
     adapter: { exists: async () => false },
   };
 
+  // 真实 Obsidian 里 activeLeaf 会指向正在使用的叶子；替身默认如此，测试可以改 activeLeaf 模拟「切到别的标签页」。
+  const state: { activeLeaf: unknown } = { activeLeaf: null };
   let view: NewMindView;
   const workspace = {
     on: () => ({ id: "event" }),
     offref: () => {},
     trigger: () => {},
-    getActiveViewOfType: () => view,
+    getActiveViewOfType: () => (state.activeLeaf === leaf ? view : null),
     getLeavesOfType: () => [],
     getMostRecentLeaf: () => null,
-    activeLeaf: null,
+    get activeLeaf() {
+      return state.activeLeaf;
+    },
     getLeaf: () => ({ setViewState: async () => {} }),
   };
   const app = {
@@ -58,9 +62,10 @@ function createHarness(diskText = EXAMPLE) {
   const leaf = { app, view: null as unknown as NewMindView, setViewState: async () => {} };
   view = new NewMindView(leaf as unknown as WorkspaceLeaf);
   leaf.view = view;
+  state.activeLeaf = leaf;
   view.file = file as unknown as ObsidianFile;
 
-  return { view, app, file, files, writes, notices };
+  return { view, app, file, files, writes, notices, leaf, state };
 }
 
 function documentOf(view: NewMindView) {
@@ -169,10 +174,20 @@ describe("NewMindView 与 Obsidian 全局快捷键抢事件", () => {
     expect(first.children.map(child => child.id)).toEqual([branchId]);
   });
 
-  it("⇧⌘N 仍然打开备注弹窗", () => {
+  it("⇧⌘N 不再由 DOM 抢，交给 Obsidian 快捷键系统（命令带默认热键）", () => {
     press(window, { key: "ArrowRight" });
-    withObsidianSwallowing(() => press(window, { key: "N", metaKey: true, shiftKey: true }));
-    expect(document.querySelector(".modal-container")).not.toBeNull();
+    const event = withObsidianSwallowing(() => press(window, { key: "N", metaKey: true, shiftKey: true }));
+    expect(document.querySelector(".modal-container")).toBeNull();
+    expect(event).not.toBeNull();
+  });
+});
+
+describe("NewMindView 只在真正活跃时响应快捷键", () => {
+  it("切到别的标签页后，快捷键不再作用在这张看不见的画布上", () => {
+    const before = harness.view.getViewData();
+    harness.state.activeLeaf = { view: {} }; // 用户切到了别的叶子
+    press(window, { key: "Tab" });
+    expect(harness.view.getViewData()).toBe(before);
   });
 });
 
@@ -339,7 +354,7 @@ describe("NewMindView 保存与冲突", () => {
 
   it("备注角标可打开并再次编辑备注", async () => {
     press(window, { key: "ArrowRight" });
-    press(window, { key: "N", metaKey: true, shiftKey: true });
+    harness.view.openNote();
 
     const first = document.querySelector(".modal-container")!;
     expect(first).not.toBeNull();
@@ -395,16 +410,16 @@ describe("NewMindView 保存与冲突", () => {
 });
 
 describe("NewMindView 备注", () => {
-  it("⇧⌘N 打开备注弹窗，保存后写入 note", () => {
-    press(window, { key: "n", metaKey: true, shiftKey: true });
+  it("备注命令打开弹窗，保存后写入 note", async () => {
+    harness.view.setViewData(EXAMPLE, true);
+    harness.view.openNote();
     const modal = document.querySelector(".newmind-note-modal");
     expect(modal).not.toBeNull();
     const textarea = modal!.querySelector("textarea") as HTMLTextAreaElement;
     textarea.value = "备注内容";
-    const save = Array.from(modal!.querySelectorAll("button")).find(
-      (button) => button.textContent === "保存备注",
-    );
-    save!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    expect(documentOf(harness.view).root.note).toBe("备注内容");
+    const buttons = Array.from(modal!.querySelectorAll("button"));
+    buttons.find((button) => button.textContent === "保存备注")!.click();
+    await harness.view.save();
+    expect(harness.files.get("逻辑图.md")).toContain("备注内容");
   });
 });

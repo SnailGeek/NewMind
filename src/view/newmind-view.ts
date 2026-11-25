@@ -593,6 +593,7 @@ export class NewMindView extends TextFileView {
   }
 
   openNote(): void {
+    debugLog("openNote");
     const store = this.store;
     if (!store) return;
     const id = store.getState().selectedId;
@@ -929,12 +930,6 @@ export class NewMindView extends TextFileView {
         this.runCommand({ type: "insert-parent" });
         return;
       }
-      if (event.shiftKey && lower === "n") {
-        event.preventDefault();
-        event.stopPropagation();
-        this.openNote();
-        return;
-      }
       if (lower === "r") {
         event.preventDefault();
         event.stopPropagation();
@@ -1009,8 +1004,13 @@ export class NewMindView extends TextFileView {
   }
 
   private isActiveView(): boolean {
-    const active = this.app.workspace.getActiveViewOfType(NewMindView);
-    return active === this;
+    const workspace = this.app.workspace;
+    // getActiveViewOfType 在"最近活跃的同类视图"上也会命中：用户切到 Markdown 源码后，
+    // 已经不显示的旧图视图仍会被当成活跃视图，快捷键就会作用在看不见的画布上。
+    if (workspace.activeLeaf !== this.leaf) {
+      return this.containerEl.contains(document.activeElement);
+    }
+    return workspace.getActiveViewOfType(NewMindView) === this;
   }
 }
 

@@ -41,7 +41,7 @@ export default class NewMindPlugin extends Plugin {
       id: "open-as-markdown",
       name: "以 Markdown 源码打开当前文件",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        const view = this.activeChartView();
         if (!view) return false;
         if (!checking) void this.openAsMarkdown(view);
         return true;
@@ -51,10 +51,16 @@ export default class NewMindPlugin extends Plugin {
     this.addCommand({
       id: "edit-note",
       name: "编辑选中主题的备注",
+      // ⇧⌘N 与 Obsidian 的"新建笔记"撞车。交给 Obsidian 的快捷键系统仲裁：
+      // 冲突会出现在「设置 → 快捷键」里，用户可以让任意一方让路，而不是我们在 DOM 里硬抢。
+      hotkeys: [{ modifiers: ["Mod", "Shift"], key: "N" }],
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        const view = this.activeChartView();
         if (!view) return false;
-        if (!checking) view.openNote();
+        if (!checking) {
+          debugLog("command: edit-note");
+          view.openNote();
+        }
         return true;
       },
     });
@@ -63,9 +69,12 @@ export default class NewMindPlugin extends Plugin {
       id: "toggle-collapse",
       name: "折叠 / 展开选中主题",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        const view = this.activeChartView();
         if (!view) return false;
-        if (!checking) view.runCommand({ type: "toggle-collapse" });
+        if (!checking) {
+          debugLog("command: toggle-collapse");
+          view.runCommand({ type: "toggle-collapse" });
+        }
         return true;
       },
     });
@@ -74,9 +83,12 @@ export default class NewMindPlugin extends Plugin {
       id: "insert-parent",
       name: "插入父主题",
       checkCallback: (checking) => {
-        const view = this.app.workspace.getActiveViewOfType(NewMindView);
+        const view = this.activeChartView();
         if (!view) return false;
-        if (!checking) view.runCommand({ type: "insert-parent" });
+        if (!checking) {
+          debugLog("command: insert-parent");
+          view.runCommand({ type: "insert-parent" });
+        }
         return true;
       },
     });
@@ -110,6 +122,12 @@ export default class NewMindPlugin extends Plugin {
     this.app.workspace.detachLeavesOfType(VIEW_TYPE_NEWMIND);
   }
 
+  /** 命令只对真正活跃的逻辑图视图生效；getActiveViewOfType 会命中已经看不到的旧视图。 */
+  private activeChartView(): NewMindView | null {
+    const view = this.app.workspace.activeLeaf?.view;
+    return view instanceof NewMindView ? view : null;
+  }
+
   private async handleFileOpen(file: TFile | null): Promise<void> {
     if (!file) {
       debugLog("file-open: null");
@@ -123,17 +141,14 @@ export default class NewMindPlugin extends Plugin {
       debugLog(`file-open: skip (switching) ${file.path}`);
       return;
     }
-    const leaves = this.app.workspace
-      .getLeavesOfType("markdown")
-      .map((leaf) => (leaf.view instanceof MarkdownView ? leaf.view.file?.path ?? "?" : leaf.view.getViewType()));
-    const leaf = this.findMarkdownLeaf(file.path);
-    debugLog(`file-open: ${file.path} markdownLeaves=[${leaves.join(", ")}] leafFound=${leaf !== null}`);
     // 先占位再 await：否则两次快速 file-open 会同时通过守卫、各切一次视图。
     this.switchingView = true;
     try {
       const marked = await this.hasChartMarker(file);
       debugLog(`file-open: marker=${marked} ${file.path}`);
       if (!marked) return;
+      const leaf = await this.waitForMarkdownLeaf(file.path);
+      debugLog(`file-open: leaf after wait=${leaf !== null} ${file.path}`);
       if (!leaf) return;
       await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
       debugLog(`file-open: switched ${file.path}`);
@@ -144,7 +159,21 @@ export default class NewMindPlugin extends Plugin {
     }
   }
 
+  /** 打开文件时 Markdown 叶子往往还没创建，file-open 只给路径；等它出现再切视图。 */
+  private async waitForMarkdownLeaf(filePath: string): Promise<WorkspaceLeaf | null> {
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const leaf = this.findMarkdownLeaf(filePath);
+      if (leaf) return leaf;
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 60);
+      });
+    }
+    return this.findMarkdownLeaf(filePath);
+  }
+
   private findMarkdownLeaf(filePath: string): WorkspaceLeaf | null {
+    const active = this.app.workspace.activeLeaf;
+    if (active && active.view instanceof MarkdownView && active.view.file?.path === filePath) return active;
     const leaves = this.app.workspace.getLeavesOfType("markdown");
     const recent = this.app.workspace.getMostRecentLeaf();
     if (recent && leaves.includes(recent) && recent.view instanceof MarkdownView) {
