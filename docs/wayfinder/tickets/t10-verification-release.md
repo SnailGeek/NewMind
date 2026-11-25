@@ -1,6 +1,6 @@
 # T10 · 整体验证与可安装包
 
-- 状态：in progress
+- 状态：closed
 - 认领：lead
 - 类型：wayfinder:task（HITL，需要最终验收）
 - 阻塞：T7、T8、T9
