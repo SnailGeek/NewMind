@@ -1,39 +1,67 @@
 # NewMind
 
-在 Obsidian 里画 **XMind 逻辑图（向右）** 的插件：一张图 = 一个专用 `.md` 文件，深色画布、四条经典分支配色、可编辑、可折叠、支持备注与撤销重做。
+在 Obsidian 里画 **XMind 风格逻辑图（向右）** 的插件：一张图 = 一个专用 `.md` 文件。
+深色画布、经典四色分支、`Tab` / `Enter` 直接长结构、折叠、备注、100 步撤销，数据仍是纯文本 Markdown。
 
-![NewMind 渲染示例](docs/preview/preview.png)
+![NewMind 渲染示例](docs/preview/preview-1x.png)
+
+上图是 [`docs/examples/style-parity.newmind.md`](docs/examples/style-parity.newmind.md) 在插件里的实际渲染（与 XMind 截图 [`docs/style-reference.png`](docs/style-reference.png) 同尺寸 1:1 取景）：平均绝对差 3.49/255，差值 >30 的像素占 2.77%，内容框几何误差 ≤2px，残差集中在文字抗锯齿边缘。
+
+## v1 支持的功能
+
+**结构**
+- 向右逻辑图：中心主题 → 分支主题 → 子主题，层级不限。
+- 第 1–4 条分支依次为浅灰 `#F2F2F2`、红 `#F22916`、黄 `#F2B804`、蓝 `#233ED9`，颜色由分支顺序自动派生，第 5 条起循环。
+- 中心主题 56px、分支 36px、子主题 28px；圆角 16px、连线 4px，父主题在子块中垂直居中。
+
+**编辑**
+- `Tab` 加子主题、`Enter` 加同级、`Shift+Enter` 插父主题，新节点自动填占位文字并全选，直接打字覆盖。
+- 双击或 `Space` 进入编辑，支持软换行（`Shift+Enter`），中文输入法组合期间不会误提交。
+- `Delete` 删子树、`Backspace` 只删当前主题（子主题提升）、`⌥↑/⌥↓` 调序。
+- 方向键在主题间移动，单选。
+
+**视图**
+- `⌘/` 折叠、`⇧⌘/` 全部折叠，折叠只隐藏不删数据。
+- 拖拽平移、`⌘`+滚轮缩放、`⌘=`/`⌘-` 缩放、`⌘0` 实际大小、`⇧⌘0` 适应画布、`⌘R` 居中。
+- 固定深色画布（`#0D0D0D`），与 XMind 经典深色样式对齐。
+
+**数据**
+- 纯文本备注 + 右上角角标，`⌥⌘N` 打开弹窗编辑。
+- `⌘Z` / `⇧⌘Z` 撤销重做（100 步历史）。
+- 保存走 `Vault.process` 原子读改写；磁盘被外部修改时拒绝覆盖并提示，可显式确认覆盖。
+- 未知字段、高版本文件、重复 ID 一律拒绝渲染并保持只读，绝不静默丢数据。
 
 ## 安装
 
-要求：Obsidian 桌面版（macOS 优先验证），最低版本 1.5.0。
+要求：Obsidian 桌面版 ≥ 1.5.0（macOS 上完成人工验收；Windows / Linux 未实机验证）。
 
-1. 构建（或在 release 里取 `main.js` / `manifest.json` / `styles.css`）：
+**方式一：手动安装**
+
+1. 下载本仓库，构建：
 
    ```bash
    npm install
    npm run build
    ```
 
-2. 安装到你的库：
+2. 复制 `main.js`、`manifest.json`、`styles.css` 到 `<你的库>/.obsidian/plugins/newmind/`；
+   或直接用脚本：
 
    ```bash
    node tools/install-plugin.mjs "/path/to/YourVault"
    ```
 
-   也可以手动把 `main.js`、`manifest.json`、`styles.css` 复制到
-   `<Vault>/.obsidian/plugins/newmind/`。
-
 3. Obsidian → 设置 → 第三方插件 → 重新加载 → 启用 **NewMind**。
 
-## 用法
+升级时替换这三个文件，然后在「第三方插件」里点一次重新加载。
 
-- 命令面板：**NewMind: 新建逻辑图**，或点左侧 ribbon 的分叉图标；另有**编辑选中主题的备注**、**折叠 / 展开选中主题**、**插入父主题**三条画布命令。
-- 打开任何带 `newmind: true` frontmatter 的 `.md` 文件会自动进入图视图；普通 Markdown 不受影响。
-- 需要看源码：命令面板 **NewMind: 以 Markdown 源码打开**；回到图视图用 **NewMind: 以逻辑图视图打开**。
-- 文件右键菜单里也有这两项。
+## 快速开始
 
-### 快捷键（v1，对齐 XMind for Mac）
+- 点左侧 ribbon 的分叉图标，或命令面板 **NewMind: 新建逻辑图**，会创建一张带三根分支的图。
+- 打开任何带 `newmind: true` frontmatter 的 `.md`，会自动进入图视图；普通笔记不受影响。
+- 想看源码：命令面板 **NewMind: 以 Markdown 源码打开**；回到图视图用 **NewMind: 以逻辑图视图打开**。文件右键菜单里也有这两项。
+
+## 快捷键（v1，对齐 XMind for Mac）
 
 | 操作 | 快捷键 |
 | --- | --- |
@@ -82,9 +110,9 @@ newmind: true
 ````
 
 - `id` 必须是全树唯一的 `^[A-Za-z0-9_-]{1,128}$`，复制节点时保留。
-- `children` 顺序就是显示顺序，也是分支配色顺序（第 1 条浅灰、第 2 红、第 3 黄、第 4 蓝，之后循环）。
+- `children` 顺序就是显示顺序，也是分支配色顺序。
 - `note`、`collapsed` 可选；`collapsed: true` 只隐藏子节点，不删除数据。
-- 未知字段、高版本文件、重复 ID 一律拒绝渲染并保持只读，绝不静默丢数据。
+- 未知字段、高版本文件、重复 ID 一律拒绝渲染并保持只读。
 
 完整规则见 [docs/file-format-v1.md](docs/file-format-v1.md)，示例见
 [docs/examples/classic-dark.newmind.md](docs/examples/classic-dark.newmind.md)。
@@ -110,15 +138,15 @@ npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例�
 - 仅向右逻辑图；不做拖拽换位、多选、富文本。
 - 固定深色画布，不跟随 Obsidian 明暗主题。
 - 不导入/导出 `.xmind`，不同步 Markdown 大纲。
-- 第 5 条以后的分支配色是四色循环，不是 XMind 的完整配色表。
-- 尚未在真实 Obsidian 中做人工交互验收（自动验证见下）。
+- 第 5 条以后的分支配色是四色循环，不是 XMind 的完整配色表；折叠控件样式是自定义的 `+/-` 角标。
+- 仅在 macOS 的 Obsidian 1.12.7 上做过人工验收，Windows / Linux 未实机验证。
 
 ## 验证状态
 
 - `npx tsc --noEmit`：通过
 - `npm test`：77 项通过（文档模型 10、文件格式 11、布局与场景 9、jsdom 视图集成 30、插件入口 17）
-- `npm run smoke`：构建产物可加载，注册 1 个视图、6 条命令、1 个 ribbon、2 个事件
+- `npm run smoke`：构建产物可加载，注册 1 个视图、6 条命令、1 个 ribbon、4 个事件
 - 与参考图的 1:1 像素比对（`docs/preview/preview-1x.png`，同文案样例 `docs/examples/style-parity.newmind.md`）：
   平均绝对差 3.49/255，差值 >30 的像素占 2.77%；非背景内容框参考图 (80,44)-(1077,613)、本插件 (79,43)-(1077,612)，
   几何误差 ≤2px，残差集中在文字抗锯齿边缘
-- 真实 Obsidian 交互验收：已完成（打开/二次打开自动进图视图、`⌘/` 折叠、`⌘Enter` 插入父主题、`⌥⌘N` 备注弹窗，用户逐项确认通过）
+- 真实 Obsidian 交互验收：已完成（打开/二次打开自动进图视图、`⌘/` 折叠、`⌘Enter` 插入父主题、`⌥⌘N` 备注弹窗逐项确认通过）
