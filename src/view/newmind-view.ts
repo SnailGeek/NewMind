@@ -1,4 +1,4 @@
-import { Notice, TextFileView, setIcon, type WorkspaceLeaf } from "obsidian";
+import { Notice, Platform, TextFileView, setIcon, type WorkspaceLeaf } from "obsidian";
 import { ChartStore, type ChartCommand, type ChartCommandResult, type NavigationDirection } from "../model/chart-store";
 import { NewMindFormatError, normalizeNewlines, type NewMindDocument, type NewMindNode } from "../model/document";
 import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../model/file-format";
@@ -13,6 +13,13 @@ import {
   type MeasureText,
 } from "../layout/layout-chart";
 import { NoteModal } from "./note-modal";
+import {
+  detectPlatform,
+  matchShortcut,
+  shortcutLabel,
+  type PlatformId,
+  type ShortcutId,
+} from "./keymap";
 
 export const VIEW_TYPE_NEWMIND = "newmind-chart";
 
@@ -63,6 +70,7 @@ export class NewMindView extends TextFileView {
   private needsInitialFit = false;
 
   private readonly measureText: MeasureText;
+  private readonly platform: PlatformId;
   private rootEl: HTMLElement | null = null;
   private svgEl: SVGSVGElement | null = null;
   private canvasEl: HTMLElement | null = null;
@@ -83,9 +91,14 @@ export class NewMindView extends TextFileView {
   private hoverFrame = 0;
   private composing = false;
 
-  constructor(leaf: WorkspaceLeaf, measureText: MeasureText = createTextMeasurer()) {
+  constructor(
+    leaf: WorkspaceLeaf,
+    measureText: MeasureText = createTextMeasurer(),
+    platform: PlatformId = detectPlatform(Platform),
+  ) {
     super(leaf);
     this.measureText = measureText;
+    this.platform = platform;
   }
 
   getViewType(): string {
@@ -124,14 +137,15 @@ export class NewMindView extends TextFileView {
       return button;
     };
 
-    this.undoButton = addTool("undo-2", "撤销（⌘Z）", () => this.undo());
-    this.redoButton = addTool("redo-2", "重做（⇧⌘Z）", () => this.redo());
-    addTool("zoom-out", "缩小（⌘−）", () => this.zoomBy(0.9));
+    const hint = (id: ShortcutId): string => shortcutLabel(id, this.platform);
+    this.undoButton = addTool("undo-2", `撤销（${hint("undo")}）`, () => this.undo());
+    this.redoButton = addTool("redo-2", `重做（${hint("redo")}）`, () => this.redo());
+    addTool("zoom-out", `缩小（${hint("zoom-out")}）`, () => this.zoomBy(0.9));
     this.zoomLabelEl = toolbar.createSpan({ cls: "newmind-zoom-label", text: "100%" });
-    addTool("zoom-in", "放大（⌘=）", () => this.zoomBy(1.1));
-    addTool("maximize", "适应画布（⇧⌘0）", () => this.fit());
-    addTool("crosshair", "回到中心主题（⌘R）", () => this.centerRoot());
-    this.noteButton = addTool("sticky-note", "编辑备注（⇧⌘N）", () => this.openNote());
+    addTool("zoom-in", `放大（${hint("zoom-in")}）`, () => this.zoomBy(1.1));
+    addTool("maximize", `适应画布（${hint("fit")}）`, () => this.fit());
+    addTool("crosshair", `回到中心主题（${hint("center-root")}）`, () => this.centerRoot());
+    this.noteButton = addTool("sticky-note", `编辑备注（${hint("open-note")}）`, () => this.openNote());
 
     this.statusEl = toolbar.createSpan({ cls: "newmind-status" });
 
@@ -139,7 +153,10 @@ export class NewMindView extends TextFileView {
     this.canvasEl = canvas;
     canvas.tabIndex = 0;
     canvas.setAttribute("role", "application");
-    canvas.setAttribute("aria-label", "NewMind 逻辑图画布。Tab 新建子节点，回车新建同级节点。");
+    canvas.setAttribute(
+      "aria-label",
+      `NewMind 逻辑图画布。Tab 新建子节点，回车新建同级节点，${shortcutLabel("toggle-collapse", this.platform)} 折叠分支，${shortcutLabel("undo", this.platform)} 撤销。`,
+    );
 
     const svg = canvas.createSvg("svg", { cls: "newmind-svg", attr: { "aria-hidden": "true" } });
     this.svgEl = svg;
@@ -892,71 +909,19 @@ export class NewMindView extends TextFileView {
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key;
 
-    if (event.altKey && !mod && (key === "ArrowUp" || key === "ArrowDown")) {
+    // 中文 / 日文输入法组字期间的按键交给输入法，否则回车会被当成「新建同级节点」。
+    if (event.isComposing) return;
+
+    const action = matchShortcut(event, this.platform);
+    if (action !== null) {
       event.preventDefault();
-        event.stopPropagation();
-      this.runCommand({ type: "reorder", direction: key === "ArrowUp" ? -1 : 1 });
+      event.stopPropagation();
+      this.runShortcut(action);
       return;
     }
 
-    if (mod) {
-      const lower = key.toLowerCase();
-      if (lower === "z") {
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.shiftKey) this.redo();
-        else this.undo();
-        return;
-      }
-      if (key === "/" || key === "?" || event.code === "Slash") {
-        event.preventDefault();
-        event.stopPropagation();
-        this.runCommand(event.shiftKey ? { type: "toggle-all-collapse" } : { type: "toggle-collapse" });
-        return;
-      }
-      if (event.altKey && event.code === "KeyN") {
-        // ⇧⌘N 被 Obsidian 的「新建笔记」独占（它在更早的捕获阶段就执行完了），所以备注改绑 ⌥⌘N。
-        // 用 code 判定：macOS 上 ⌥N 会输入死键 ˜，event.key 拿不到 "n"。
-        event.preventDefault();
-        event.stopPropagation();
-        this.openNote();
-        return;
-      }
-      if (key === "Enter") {
-        // 插入父主题：把选中节点包一层。XMind 官方文档没记录这个快捷键，这里按 ⌘Enter 自定义。
-        event.preventDefault();
-        event.stopPropagation();
-        this.runCommand({ type: "insert-parent" });
-        return;
-      }
-      if (lower === "r") {
-        event.preventDefault();
-        event.stopPropagation();
-        this.centerRoot();
-        return;
-      }
-      if (key === "=" || key === "+") {
-        event.preventDefault();
-        event.stopPropagation();
-        this.zoomBy(1.1);
-        return;
-      }
-      if (key === "-" || key === "_") {
-        event.preventDefault();
-        event.stopPropagation();
-        this.zoomBy(0.9);
-        return;
-      }
-      if (key === "0" || key === ")" || event.code === "Digit0") {
-        event.preventDefault();
-        event.stopPropagation();
-        // XMind 的 ⌘0 是「实际大小」(100%)；「适应画布」官方没有快捷键，这里给 ⇧⌘0。
-        if (event.shiftKey) this.fit();
-        else this.actualSize();
-        return;
-      }
-      return;
-    }
+    // 没被快捷键表认下的组合键原样放行：Obsidian 的全局命令、系统的 Win+… 都还要用。
+    if (mod || event.altKey) return;
 
     switch (key) {
       case "Tab":
@@ -998,6 +963,51 @@ export class NewMindView extends TextFileView {
         this.startEdit(store.getState().selectedId);
         return;
       default:
+        return;
+    }
+  }
+
+  /** 把快捷键表里的动作落到视图方法上；按键本身长什么样由 keymap 决定。 */
+  private runShortcut(action: ShortcutId): void {
+    switch (action) {
+      case "undo":
+        this.undo();
+        return;
+      case "redo":
+        this.redo();
+        return;
+      case "toggle-collapse":
+        this.runCommand({ type: "toggle-collapse" });
+        return;
+      case "toggle-all-collapse":
+        this.runCommand({ type: "toggle-all-collapse" });
+        return;
+      case "open-note":
+        this.openNote();
+        return;
+      case "insert-parent":
+        this.runCommand({ type: "insert-parent" });
+        return;
+      case "center-root":
+        this.centerRoot();
+        return;
+      case "zoom-in":
+        this.zoomBy(1.1);
+        return;
+      case "zoom-out":
+        this.zoomBy(0.9);
+        return;
+      case "actual-size":
+        this.actualSize();
+        return;
+      case "fit":
+        this.fit();
+        return;
+      case "reorder-up":
+        this.runCommand({ type: "reorder", direction: -1 });
+        return;
+      case "reorder-down":
+        this.runCommand({ type: "reorder", direction: 1 });
         return;
     }
   }

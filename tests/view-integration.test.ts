@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
 import { parseNewMindMarkdown } from "../src/model/file-format";
 import { TFile } from "./support/obsidian-stub";
+import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
 import type { TFile as ObsidianFile } from "obsidian";
 
@@ -16,7 +17,7 @@ const EXAMPLE = readFileSync(path.resolve(process.cwd(), "docs/examples/classic-
 
 type Harness = ReturnType<typeof createHarness>;
 
-function createHarness(diskText = EXAMPLE) {
+function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   const files = new Map<string, string>([["逻辑图.md", diskText]]);
   const writes: string[] = [];
   const notices: string[] = [];
@@ -60,7 +61,7 @@ function createHarness(diskText = EXAMPLE) {
     metadataCache: { getFileCache: () => ({ frontmatter: { newmind: true } }) },
   };
   const leaf = { app, view: null as unknown as NewMindView, setViewState: async () => {} };
-  view = new NewMindView(leaf as unknown as WorkspaceLeaf);
+  view = new NewMindView(leaf as unknown as WorkspaceLeaf, undefined, platform);
   leaf.view = view;
   state.activeLeaf = leaf;
   view.file = file as unknown as ObsidianFile;
@@ -88,14 +89,19 @@ function editorOf(view: NewMindView): HTMLTextAreaElement {
 
 let harness: Harness;
 
-beforeEach(async () => {
-  harness = createHarness();
-  await (harness.view as unknown as { onOpen(): Promise<void> }).onOpen();
+/** onOpen + 固定画布尺寸 + 灌入示例文件；换平台时复用同一套初始化。 */
+async function open(target: Harness): Promise<Harness> {
+  await (target.view as unknown as { onOpen(): Promise<void> }).onOpen();
   // jsdom 不做布局，画布尺寸恒为 0；给一个固定尺寸，让缩放/适应/居中的几何路径可测。
-  const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+  const canvas = target.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
   Object.defineProperty(canvas, "clientWidth", { value: 900 });
   Object.defineProperty(canvas, "clientHeight", { value: 600 });
-  harness.view.setViewData(EXAMPLE, true);
+  target.view.setViewData(EXAMPLE, true);
+  return target;
+}
+
+beforeEach(async () => {
+  harness = await open(createHarness());
 });
 
 afterEach(() => {
@@ -411,6 +417,130 @@ describe("NewMindView 保存与冲突", () => {
     expect(harness.view.containerEl.querySelector(".newmind-error")).not.toBeNull();
     await harness.view.save();
     expect(harness.writes).toHaveLength(0);
+  });
+});
+
+describe("NewMindView 在 Windows / Linux 上的快捷键", () => {
+  let win: Harness;
+
+  beforeEach(async () => {
+    // 外层 beforeEach 已经建了一个 mac 视图；这里让它「失活」，避免同一按键被两个视图同时消费。
+    harness.state.activeLeaf = { view: {} };
+    win = await open(createHarness(EXAMPLE, "windows"));
+  });
+
+  afterEach(() => {
+    win?.view.unload();
+  });
+
+  it("tooltip 显示 Ctrl 组合，不再出现 ⌘ 符号", () => {
+    const titles = Array.from(win.view.containerEl.querySelectorAll(".newmind-tool")).map((button) =>
+      button.getAttribute("title"),
+    );
+    expect(titles).toEqual([
+      "撤销（Ctrl+Z）",
+      "重做（Ctrl+Shift+Z / Ctrl+Y）",
+      "缩小（Ctrl+−）",
+      "放大（Ctrl+=）",
+      "适应画布（Ctrl+Shift+0）",
+      "回到中心主题（Ctrl+R）",
+      "编辑备注（Ctrl+Alt+N / F2）",
+    ]);
+    expect(titles.join("")).not.toContain("⌘");
+  });
+
+  it("画布 aria-label 用 Ctrl 说明折叠与撤销", () => {
+    const label = win.view.containerEl.querySelector(".newmind-canvas-wrap")!.getAttribute("aria-label");
+    expect(label).toContain("Ctrl+/ 折叠分支");
+    expect(label).toContain("Ctrl+Z 撤销");
+  });
+
+  it("Ctrl+/ 折叠、Ctrl+Shift+/ 全部折叠", () => {
+    press(window, { key: "ArrowRight" });
+    const before = nodes(win.view).length;
+    press(window, { key: "/", ctrlKey: true });
+    expect(nodes(win.view).length).toBeLessThan(before);
+
+    press(window, { key: "?", shiftKey: true, ctrlKey: true, code: "Slash" });
+    expect(nodes(win.view)).toHaveLength(1);
+  });
+
+  it("Ctrl+Z 撤销、Ctrl+Shift+Z 与 Ctrl+Y 重做", () => {
+    const count = () => documentOf(win.view).root.children.length;
+    const settle = () => press(editorOf(win.view), { key: "Enter" });
+
+    press(window, { key: "Tab" });
+    settle();
+    expect(count()).toBe(5);
+
+    // 新增与写入文本各是一条历史，撤销两次才回到 4 个分支。
+    press(window, { key: "z", ctrlKey: true });
+    press(window, { key: "z", ctrlKey: true });
+    expect(count()).toBe(4);
+
+    press(window, { key: "z", ctrlKey: true, shiftKey: true });
+    press(window, { key: "z", ctrlKey: true, shiftKey: true });
+    expect(count()).toBe(5);
+
+    press(window, { key: "z", ctrlKey: true });
+    press(window, { key: "y", ctrlKey: true });
+    expect(count()).toBe(5);
+  });
+
+  it("Ctrl+Enter 插入父主题", () => {
+    press(window, { key: "ArrowRight" });
+    press(window, { key: "Enter", ctrlKey: true });
+    const first = documentOf(win.view).root.children[0]!;
+    expect(first.children).toHaveLength(1);
+  });
+
+  it("Ctrl+/ 之外的组合不会被 Win 键触发（metaKey 交给系统）", () => {
+    press(window, { key: "ArrowRight" });
+    const before = nodes(win.view).length;
+    press(window, { key: "/", metaKey: true });
+    expect(nodes(win.view).length).toBe(before);
+  });
+
+  it("Ctrl+Alt+N 与 F2 都能打开备注弹窗", () => {
+    press(window, { key: "n", ctrlKey: true, altKey: true, code: "KeyN" });
+    expect(document.querySelector(".modal-container")).not.toBeNull();
+    document.body.replaceChildren();
+
+    press(window, { key: "F2" });
+    expect(document.querySelector(".modal-container")).not.toBeNull();
+  });
+
+  it("Ctrl+0 实际大小、Ctrl+Shift+0 适应画布、Ctrl+= / Ctrl+− 缩放", () => {
+    const label = win.view.containerEl.querySelector(".newmind-zoom-label");
+    const scaleOf = () => Number(label!.textContent!.replace("%", ""));
+
+    press(window, { key: "=", ctrlKey: true });
+    const zoomedIn = scaleOf();
+    press(window, { key: "-", ctrlKey: true });
+    expect(scaleOf()).toBeLessThan(zoomedIn);
+
+    press(window, { key: "0", code: "Digit0", ctrlKey: true });
+    expect(scaleOf()).toBe(100);
+
+    press(window, { key: ")", code: "Digit0", ctrlKey: true, shiftKey: true });
+    expect(scaleOf()).toBeLessThan(100);
+  });
+
+  it("Ctrl+R 回到中心主题", () => {
+    const before = win.view.getViewData();
+    press(window, { key: "=", ctrlKey: true });
+    press(window, { key: "r", ctrlKey: true });
+    expect(win.view.getViewData()).toBe(before);
+    expect(win.view.containerEl.querySelector(".newmind-canvas-wrap")).not.toBeNull();
+  });
+
+  it("Alt+↑ / Alt+↓ 调整节点顺序", () => {
+    press(window, { key: "ArrowRight" });
+    press(window, { key: "ArrowDown" });
+    const ids = () => documentOf(win.view).root.children.map((child) => child.id);
+    const before = ids();
+    press(window, { key: "ArrowUp", altKey: true });
+    expect(ids()).not.toEqual(before);
   });
 });
 

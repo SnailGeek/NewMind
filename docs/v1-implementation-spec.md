@@ -2,11 +2,11 @@
 
 ## 1. 完成定义
 
-在 macOS 桌面版 Obsidian 中，用户可以新建并重新打开专用 `.md` 逻辑图；添加、选择、编辑、删除、调序、折叠节点；编辑纯文本备注；撤销重做；缩放、平移、适应画布。默认示例在视觉上对齐 `docs/style-reference.png`，普通 Markdown 不受影响，异常文件不会被静默覆盖。
+在桌面版 Obsidian（macOS / Windows / Linux）中，用户可以新建并重新打开专用 `.md` 逻辑图；添加、选择、编辑、删除、调序、折叠节点；编辑纯文本备注；撤销重做；缩放、平移、适应画布。默认示例在视觉上对齐 `docs/style-reference.png`，普通 Markdown 不受影响，异常文件不会被静默覆盖。
 
 ## 2. 已确认约束
 
-- 仅向右逻辑图，固定深色画布，桌面端，macOS 优先。
+- 仅向右逻辑图，固定深色画布，桌面端（macOS 已人工验收；Windows / Linux 键位按 `Ctrl` 系实现并有自动化覆盖）。
 - 单选；节点与备注均为纯文本；Enter 确认、Shift+Enter 软换行。
 - SVG 绘制；中文 IME composition 期间不处理提交键或画布快捷键。
 - 文件格式严格遵循 `docs/file-format-v1.md`；一张图由一个专用 Markdown 文件承载。
@@ -55,21 +55,24 @@ Obsidian adapter：文件生命周期、安全保存、DOM 事件、文本编辑
 
 ## 5. 交互矩阵
 
-| 操作 | macOS | 其他桌面 |
+| 操作 | macOS | Windows / Linux |
 |---|---|---|
 | 新建子节点并编辑 | Tab | Tab |
 | 新建后/前同级节点 | Return / Shift+Return | 同左 |
+| 插入父主题 | Cmd+Return | Ctrl+Return |
 | 删除子树 | Delete | Delete |
-| 删除单节点保留子节点 | Cmd+Backspace | Ctrl+Backspace |
+| 删除单节点保留子节点 | Backspace | Backspace |
 | 编辑 / 确认 / 换行 | 双击或 Space / Return / Shift+Return | 同左 |
-| 撤销 / 重做 | Cmd+Z / Shift+Cmd+Z | Ctrl+Z / Shift+Ctrl+Z |
-| 折叠当前 / 全部切换 | Cmd+/ / Shift+Cmd+/ | Ctrl+/ / Shift+Ctrl+/ |
+| 撤销 / 重做 | Cmd+Z / Shift+Cmd+Z | Ctrl+Z / Ctrl+Shift+Z（或 Ctrl+Y） |
+| 折叠当前 / 全部切换 | Cmd+/ / Shift+Cmd+/ | Ctrl+/ / Ctrl+Shift+/ |
 | 同级调序 | Option+↑↓ | Alt+↑↓ |
-| 备注 | Shift+Cmd+N | Shift+Ctrl+N |
+| 备注 | Option+Cmd+N | Ctrl+Alt+N（备选 F2） |
 | 回中心 | Cmd+R | Ctrl+R |
-| 缩放 / 实际大小 | Cmd+= / Cmd+- / Cmd+0；Cmd+滚轮 | Ctrl 对应 |
+| 缩放 / 实际大小 / 适应 | Cmd+= / Cmd+- / Cmd+0 / Shift+Cmd+0；Cmd+滚轮 | Ctrl 对应；Ctrl+滚轮 |
 | 导航 | ↑↓ 同级，← 父，→ 首个可见子节点 | 同左 |
 | 平移 / 适应 | 空白拖拽、普通滚轮；工具栏适应按钮 | 同左 |
+
+键位表是唯一事实来源：`src/view/keymap.ts` 同时提供「匹配」和「显示」，工具栏 tooltip、画布 aria-label 与真实绑定不会再各写一份。macOS 上 Ctrl 可作为 Cmd 的别名；Windows / Linux 只认 Ctrl，Win 键组合不抢。
 
 新节点创建后选中并进入文本编辑；删除后选中合理的相邻节点或父节点；撤销重做恢复文档与当时选择。root 不删除。
 

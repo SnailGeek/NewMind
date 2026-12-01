@@ -19,7 +19,12 @@ const valid: NewMindDocument = {
 
 describe("NewMind Markdown format", () => {
   it("round-trips the validated classic example", () => {
-    const source = readFileSync(new URL("../docs/examples/classic-dark.newmind.md", import.meta.url), "utf8");
+    // 仓库里这份示例的换行跟 git 的 autocrlf 走：Windows 检出的是 CRLF，macOS/Linux 是 LF。
+    // 序列化的产物固定是 LF，所以比较前先归一化，避免测试结果取决于谁在哪台机器上 checkout。
+    const source = readFileSync(new URL("../docs/examples/classic-dark.newmind.md", import.meta.url), "utf8").replace(
+      /\r\n/g,
+      "\n",
+    );
     const document = parseNewMindMarkdown(source);
     expect(document.root.children).toHaveLength(4);
     expect(serializeNewMindMarkdown(document)).toBe(source);
