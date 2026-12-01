@@ -1,1 +1,4 @@
 node_modules/
+
+# deck 预检的写权限探针
+.dsh-write-probe
