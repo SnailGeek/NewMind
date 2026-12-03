@@ -6,13 +6,13 @@ import { NewMindView, VIEW_TYPE_NEWMIND } from "./view/newmind-view";
 const FRONTMATTER_MARKER = /^newmind[ \t]*:[ \t]*true[ \t]*$/m;
 
 export default class NewMindPlugin extends Plugin {
-  private switchingView = false;
-  /** 用户显式要求看 Markdown 源码时，别让自动切换把他踢回图视图。 */
+  /** 用户显式要求看 Markdown 源码时，短暂压制自动切换，避免 layout-change 立刻把他踢回图视图。 */
   private suppressedPath: string | null = null;
-  /** 刚切过的文件：Obsidian 之后还会补发 layout-change，别再切一次，否则会多开一个标签页。 */
+  private suppressedAt = 0;
+  /** 刚切过的文件：Obsidian 之后还会补发 layout-change，别再切一次。 */
   private recentSwitch: { path: string; at: number } | null = null;
-  /** 正在切换时又来了 layout-change：等这次切完再补扫一次，别把请求丢掉。 */
-  private pendingRescan = false;
+  /** 同一个文件正在切换：重复 file-open 直接忽略，避免 setViewState 被调用两次。 */
+  private inflight = new Set<string>();
 
   async onload(): Promise<void> {
     this.registerView(VIEW_TYPE_NEWMIND, (leaf) => new NewMindView(leaf));
@@ -92,6 +92,237 @@ export default class NewMindPlugin extends Plugin {
       },
     });
 
+    this.addCommand({
+      id: "add-relationship",
+      name: "添加关系线（先选起点）",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.startRelationship();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-boundary",
+      name: "给选中主题添加外框",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addBoundary();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-summary",
+      name: "给选中主题的子主题添加概要",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addSummary();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-callout",
+      name: "给选中主题添加标注",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addCallout();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-floating-topic",
+      name: "添加浮动主题",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addFloating();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-sheet",
+      name: "新建 Sheet",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addSheet();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "remove-sheet",
+      name: "删除当前 Sheet",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.removeActiveSheet();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-image",
+      name: "给选中主题添加本地图片",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addImage();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "edit-link",
+      name: "给选中主题设置超链接",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.editLink();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-attachment",
+      name: "给选中主题添加附件",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addAttachment();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-audio",
+      name: "给选中主题添加音频",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.addAudio();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "add-equation",
+      name: "给选中主题添加公式",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.editEquation();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "find-topics",
+      name: "查找或替换主题",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.openFind();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "view-all-notes",
+      name: "备注总览",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.openNotesOverview();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "open-outliner",
+      name: "打开大纲",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.openOutliner();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "start-pitch",
+      name: "开始演示",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.startPitch();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "toggle-zen",
+      name: "切换专注模式",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.toggleZen();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "import-xmind",
+      name: "导入 .xmind 文件",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) view.importXMindFile();
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: "export-xmind",
+      name: "导出为 .xmind 文件",
+      checkCallback: (checking) => {
+        const view = this.activeChartView();
+        if (!view) return false;
+        if (!checking) void view.exportXMindFile();
+        return true;
+      },
+    });
+
+    const fileCommands: Array<{ id: string; name: string; run: (view: NewMindView) => void }> = [
+      { id: "import-markdown-outline", name: "从 Markdown 大纲导入", run: (view) => view.importOutlineFile("md") },
+      { id: "import-opml", name: "从 OPML 导入", run: (view) => view.importOutlineFile("opml") },
+      { id: "export-markdown-outline", name: "导出 Markdown 大纲", run: (view) => void view.exportMarkdownFile() },
+      { id: "export-opml", name: "导出 OPML", run: (view) => void view.exportOpmlFile() },
+      { id: "export-svg", name: "导出 SVG", run: (view) => void view.exportSvgFile() },
+      { id: "export-png", name: "导出 PNG", run: (view) => void view.exportPngFile() },
+      { id: "print-chart", name: "打印当前导图", run: (view) => view.printChart() },
+    ];
+    for (const command of fileCommands) {
+      this.addCommand({
+        id: command.id,
+        name: command.name,
+        checkCallback: (checking) => {
+          const view = this.activeChartView();
+          if (!view) return false;
+          if (!checking) command.run(view);
+          return true;
+        },
+      });
+    }
+
     this.registerEvent(
       this.app.workspace.on("file-open", (file) => {
         void this.handleFileOpen(file);
@@ -125,6 +356,20 @@ export default class NewMindPlugin extends Plugin {
       }),
     );
 
+    // Obsidian 对「点击已经处于激活状态的 Markdown 文件」不会补发 file-open：
+    // 用户看到源码视图后再点同一个文件，什么都不会发生。这里直接监听文件列表点击补一刀。
+    this.registerDomEvent(document, "click", (event) => {
+      const target = event.target as HTMLElement | null;
+      const item = target?.closest<HTMLElement>(".nav-file-title");
+      const path = item?.getAttribute("data-path");
+      if (!path) return;
+      const file = this.app.vault.getAbstractFileByPath(path);
+      if (!(file instanceof TFile) || file.extension !== "md") return;
+      window.setTimeout(() => {
+        void this.handleFileOpen(file);
+      }, 80);
+    });
+
     this.app.workspace.onLayoutReady(() => {
       void this.handleFileOpen(this.app.workspace.getActiveFile());
     });
@@ -141,39 +386,22 @@ export default class NewMindPlugin extends Plugin {
   }
 
   private async handleFileOpen(file: TFile | null): Promise<void> {
-    if (!file) {
+    if (!file || file.extension !== "md") {
       return;
     }
-    if (file.extension !== "md") {
+    if (!(await this.hasChartMarker(file))) return;
+    if (this.isSuppressed(file.path)) return;
+    if (this.inflight.has(file.path)) return;
+    const existing = this.app.workspace
+      .getLeavesOfType(VIEW_TYPE_NEWMIND)
+      .find((leaf) => (leaf.view as NewMindView).file?.path === file.path);
+    if (existing) {
+      this.app.workspace.setActiveLeaf(existing, { focus: true });
       return;
     }
-    if (this.switchingView) {
-      return;
-    }
-    // 先占位再 await：否则两次快速 file-open 会同时通过守卫、各切一次视图。
-    this.switchingView = true;
-    try {
-      const marked = await this.hasChartMarker(file);
-      if (!marked) return;
-      if (file.path === this.suppressedPath) return;
-      const leaf = await this.waitForMarkdownLeaf(file.path);
-      if (!leaf) {
-        // 叶子还没建出来：先让「活跃叶子」这条路径兜底，布局变了会再触发一次。
-        this.switchingView = false;
-        await this.switchActiveLeafIfChart();
-        return;
-      }
-      this.recentSwitch = { path: file.path, at: Date.now() };
-      await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
-    } catch {
-      // 切换失败就留在源码视图，不打断用户。
-    } finally {
-      this.switchingView = false;
-      if (this.pendingRescan) {
-        this.pendingRescan = false;
-        void this.switchActiveLeafIfChart();
-      }
-    }
+    const leaf = (await this.waitForMarkdownLeaf(file.path)) ?? this.app.workspace.activeLeaf;
+    if (!leaf) return;
+    await this.showChart(leaf, file);
   }
 
   /** 打开文件时 Markdown 叶子往往还没创建，file-open 只给路径；等它出现再切视图。 */
@@ -191,15 +419,23 @@ export default class NewMindPlugin extends Plugin {
   private findMarkdownLeaf(filePath: string): WorkspaceLeaf | null {
     const active = this.app.workspace.activeLeaf;
     if (active && active.view instanceof MarkdownView && active.view.file?.path === filePath) return active;
-    const leaves = this.app.workspace.getLeavesOfType("markdown");
-    const recent = this.app.workspace.getMostRecentLeaf();
-    if (recent && leaves.includes(recent) && recent.view instanceof MarkdownView) {
-      if (recent.view.file?.path === filePath) return recent;
-    }
-    for (const leaf of leaves) {
+    for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       if (leaf.view instanceof MarkdownView && leaf.view.file?.path === filePath) return leaf;
     }
     return null;
+  }
+
+  private async showChart(leaf: WorkspaceLeaf, file: TFile): Promise<void> {
+    if (this.inflight.has(file.path)) return;
+    this.inflight.add(file.path);
+    this.recentSwitch = { path: file.path, at: Date.now() };
+    try {
+      await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
+    } catch {
+      // 切换失败就留在源码视图，不打断用户。
+    } finally {
+      this.inflight.delete(file.path);
+    }
   }
 
   private async hasChartMarker(file: TFile): Promise<boolean> {
@@ -215,6 +451,20 @@ export default class NewMindPlugin extends Plugin {
     }
   }
 
+  private isSuppressed(path: string): boolean {
+    if (this.suppressedPath !== path) {
+      // 已经切到别的文件：上一条压制失效。
+      this.suppressedPath = null;
+      return false;
+    }
+    // 只压制打开源码后的几秒；用户之后重新打开同一文件仍应看到图。
+    if (Date.now() - this.suppressedAt > 3000) {
+      this.suppressedPath = null;
+      return false;
+    }
+    return true;
+  }
+
   private async openAsChart(file: TFile): Promise<void> {
     const leaf = this.app.workspace.getLeaf("tab");
     await leaf.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
@@ -224,39 +474,24 @@ export default class NewMindPlugin extends Plugin {
     const file = view.file;
     if (!file) return;
     this.suppressedPath = file.path;
+    this.suppressedAt = Date.now();
     await view.leaf.setViewState({ type: "markdown", state: { file: file.path }, active: true });
   }
 
   /** 幂等：只要当前活跃叶子显示的是带标记的 Markdown，就把它换成图视图。 */
   private async switchActiveLeafIfChart(): Promise<void> {
-    if (this.switchingView) {
-      this.pendingRescan = true;
-      return;
-    }
     const leaf = this.app.workspace.activeLeaf;
     const view = leaf?.view;
     if (!view || view instanceof NewMindView) return;
     const file = (view as { file?: TFile | null }).file ?? null;
     if (!file || file.extension !== "md") return;
-    if (this.suppressedPath === file.path) return;
+    if (this.isSuppressed(file.path)) return;
     const recent = this.recentSwitch;
     if (recent && recent.path === file.path && Date.now() - recent.at < 2000) return;
-    // 先占位再 await：判定标记要读文件，这期间来的 layout-change 排队等这次切完。
-    this.switchingView = true;
-    try {
-      if (!(await this.hasChartMarker(file))) return;
-      if (this.suppressedPath === file.path) return;
-      this.recentSwitch = { path: file.path, at: Date.now() };
-      await leaf!.setViewState({ type: VIEW_TYPE_NEWMIND, state: { file: file.path }, active: true });
-    } catch {
-      // 切换失败就留在源码视图。
-    } finally {
-      this.switchingView = false;
-      if (this.pendingRescan) {
-        this.pendingRescan = false;
-        void this.switchActiveLeafIfChart();
-      }
-    }
+    if (!(await this.hasChartMarker(file))) return;
+    if (this.isSuppressed(file.path)) return;
+    if (!leaf) return;
+    await this.showChart(leaf, file);
   }
 
   private async createChart(): Promise<void> {

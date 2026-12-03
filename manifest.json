@@ -1,9 +1,9 @@
 {
   "id": "newmind",
   "name": "NewMind",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "minAppVersion": "1.5.0",
-  "description": "以 XMind 经典深色风格绘制逻辑图的 Obsidian 插件。",
+  "description": "在 Obsidian 里编辑 XMind 26 风格的思维导图：富文本、标记、多媒体、多 Sheet、主题与 .xmind 互导。",
   "author": "zero",
   "authorUrl": "",
   "isDesktopOnly": true

@@ -1,9 +1,16 @@
 import {
   NewMindFormatError,
+  NEW_MIND_VERSION,
+  documentVersion,
   type NewMindDocument,
   normalizeNewlines,
   validateDocument,
 } from "./document";
+
+export type ParsedNewMindFile = {
+  document: NewMindDocument;
+  sourceVersion: 1 | 2;
+};
 
 function extractJson(markdown: string): string {
   const lines = normalizeNewlines(markdown).split("\n");
@@ -48,7 +55,7 @@ function extractJson(markdown: string): string {
   return blocks[0]!;
 }
 
-export function parseNewMindMarkdown(markdown: string): NewMindDocument {
+export function parseNewMindMarkdownDetailed(markdown: string): ParsedNewMindFile {
   const json = extractJson(markdown);
   let value: unknown;
   try {
@@ -57,10 +64,31 @@ export function parseNewMindMarkdown(markdown: string): NewMindDocument {
     const reason = error instanceof Error ? error.message : String(error);
     throw new NewMindFormatError(`JSON 解析失败：${reason}`, "INVALID_JSON");
   }
-  return validateDocument(value);
+  const sourceVersion = documentVersion(value);
+  return { document: validateDocument(value), sourceVersion };
+}
+
+export function parseNewMindMarkdown(markdown: string): NewMindDocument {
+  return parseNewMindMarkdownDetailed(markdown).document;
 }
 
 export function serializeNewMindMarkdown(document: NewMindDocument): string {
-  const canonical = validateDocument(document);
-  return `---\nnewmind: true\n---\n\`\`\`json\n${JSON.stringify(canonical, null, 2)}\n\`\`\`\n`;
+  // 多 sheet 文档在内存里保留 root 镜像，但文件只写 sheets；先去掉 root 再走严格校验。
+  const candidate = document.sheets
+    ? { version: NEW_MIND_VERSION, sheets: document.sheets, activeSheetId: document.activeSheetId }
+    : document;
+  const canonical = validateDocument(candidate);
+  const payload = canonical.sheets
+    ? {
+        version: NEW_MIND_VERSION,
+        sheets: canonical.sheets,
+        activeSheetId: canonical.activeSheetId,
+      }
+    : {
+        version: NEW_MIND_VERSION,
+        root: canonical.root,
+        ...(canonical.structure === undefined ? {} : { structure: canonical.structure }),
+        ...(canonical.compact === undefined ? {} : { compact: canonical.compact }),
+      };
+  return `---\nnewmind: true\n---\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\n`;
 }

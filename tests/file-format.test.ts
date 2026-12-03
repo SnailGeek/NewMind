@@ -9,7 +9,7 @@ function wrap(value: unknown, marker = "newmind: true"): string {
 }
 
 const valid: NewMindDocument = {
-  version: 1,
+  version: 2,
   root: {
     id: "root",
     text: "中心主题",
@@ -63,9 +63,26 @@ describe("NewMind Markdown format", () => {
 
   it("rejects a future version instead of silently dropping spans", () => {
     const value = structuredClone(valid) as unknown as Record<string, unknown>;
-    value.version = 2;
+    value.version = 3;
     (value.root as Record<string, unknown>).spans = [];
-    expect(() => parseNewMindMarkdown(wrap(value))).toThrowError(/不支持图文档版本 2/);
+    expect(() => parseNewMindMarkdown(wrap(value))).toThrowError(/不支持图文档版本 3/);
+  });
+
+  it("migrates a v1 document to v2 when parsed and always writes v2", () => {
+    const legacy = {
+      version: 1,
+      root: {
+        id: "root",
+        text: "旧图",
+        children: [{ id: "branch", text: "旧分支", children: [] }],
+      },
+    };
+    const parsed = parseNewMindMarkdown(wrap(legacy));
+    expect(parsed.version).toBe(2);
+    expect(parsed.root.children[0]!.text).toBe("旧分支");
+    const output = serializeNewMindMarkdown(parsed);
+    const json = JSON.parse(output.split("```json\n")[1]!.split("\n```")[0]!);
+    expect(json.version).toBe(2);
   });
 
   it("rejects unknown fields at document and node levels", () => {

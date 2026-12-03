@@ -22,7 +22,11 @@ export type ShortcutId =
   | "actual-size"
   | "fit"
   | "reorder-up"
-  | "reorder-down";
+  | "reorder-down"
+  | "add-relationship"
+  | "add-boundary"
+  | "add-image"
+  | "edit-link";
 
 interface Chord {
   /** 是否要求平台主修饰键（mac 的 ⌘、Windows / Linux 的 Ctrl）。省略为 true。 */
@@ -64,6 +68,12 @@ const MAC: Record<ShortcutId, Chord[]> = {
   fit: [{ mod: true, shift: true, keys: ["0", ")"], codes: ["Digit0"], label: "0" }],
   "reorder-up": [{ mod: false, alt: true, keys: ["ArrowUp"], label: "↑" }],
   "reorder-down": [{ mod: false, alt: true, keys: ["ArrowDown"], label: "↓" }],
+  // XMind 26 安装包：⇧⌘R 关系线、⇧⌘B 外框。
+  "add-relationship": [{ mod: true, shift: true, keys: ["r"], label: "R" }],
+  "add-boundary": [{ mod: true, shift: true, keys: ["b"], label: "B" }],
+  // XMind 26 安装包：⇧⌘I 图片、⌘K 链接。
+  "add-image": [{ mod: true, shift: true, keys: ["i"], label: "I" }],
+  "edit-link": [{ mod: true, keys: ["k"], label: "K" }],
 };
 
 const WINDOWS: Record<ShortcutId, Chord[]> = {
@@ -96,6 +106,12 @@ const WINDOWS: Record<ShortcutId, Chord[]> = {
   fit: [{ mod: true, shift: true, keys: ["0", ")"], codes: ["Digit0"], label: "0" }],
   "reorder-up": [{ mod: false, alt: true, keys: ["ArrowUp"], label: "↑" }],
   "reorder-down": [{ mod: false, alt: true, keys: ["ArrowDown"], label: "↓" }],
+  // XMind 26 安装包：⇧⌘R 关系线、⇧⌘B 外框。
+  "add-relationship": [{ mod: true, shift: true, keys: ["r"], label: "R" }],
+  "add-boundary": [{ mod: true, shift: true, keys: ["b"], label: "B" }],
+  // XMind 26 安装包：⇧⌘I 图片、⌘K 链接。
+  "add-image": [{ mod: true, shift: true, keys: ["i"], label: "I" }],
+  "edit-link": [{ mod: true, keys: ["k"], label: "K" }],
 };
 
 /** 匹配优先级：多修饰键的组合先看，避免被更宽松的组合吃掉。 */
@@ -113,6 +129,10 @@ const MATCH_ORDER: readonly ShortcutId[] = [
   "center-root",
   "reorder-up",
   "reorder-down",
+  "add-relationship",
+  "add-boundary",
+  "add-image",
+  "edit-link",
 ];
 
 function tableFor(platform: PlatformId): Record<ShortcutId, Chord[]> {

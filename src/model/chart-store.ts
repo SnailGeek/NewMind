@@ -1,13 +1,38 @@
 import {
+  activeSheet,
   cloneDocument,
+  cloneSubtreeWithFreshIds,
   createNode,
   createNodeId,
+  ensureSheets,
   normalizeNewlines,
+  validateDocument,
+  type Boundary,
   type NewMindDocument,
   type NewMindNode,
+  type Numbering,
+  type Relationship,
+  type StructureType,
+  type TextSpan,
+  type ThemeSettings,
+  type TopicAttachment,
+  type TopicAudio,
+  type TopicImage,
+  type TopicStyle,
 } from "./document";
-
 export type NavigationDirection = "up" | "down" | "left" | "right";
+
+export type TopicPatch = {
+  markers?: string[] | null;
+  labels?: string[] | null;
+  todo?: boolean | null;
+  numbering?: Numbering | null;
+  link?: string | null;
+  image?: TopicImage | null;
+  attachment?: TopicAttachment | null;
+  audio?: TopicAudio | null;
+  equation?: string | null;
+};
 
 export type ChartCommand =
   | { type: "select"; id: string }
@@ -16,12 +41,40 @@ export type ChartCommand =
   | { type: "add-sibling"; position: "before" | "after" }
   | { type: "delete" }
   | { type: "delete-single" }
+  | { type: "add-sheet"; title?: string }
+  | { type: "remove-sheet"; id: string }
+  | { type: "rename-sheet"; id: string; title: string }
+  | { type: "select-sheet"; id: string }
+  | { type: "apply-skeleton"; id: string | null }
+  | { type: "set-theme"; theme?: ThemeSettings | null }
+  | { type: "set-structure"; structure: StructureType }
+  | { type: "set-compact"; compact: boolean }
+  | { type: "delete-many"; ids: string[] }
+  | { type: "toggle-collapse-many"; ids: string[]; collapsed?: boolean }
+  | { type: "set-style-many"; ids: string[]; style?: TopicStyle }
+  | { type: "move-node"; id: string; parentId: string; index: number }
+  | { type: "paste-subtrees"; parentId: string; nodes: NewMindNode[] }
+  | { type: "replace-text"; query: string; replacement: string }
   | { type: "insert-parent" }
   | { type: "set-text"; id: string; text: string }
+  | { type: "set-spans"; id: string; spans?: TextSpan[] }
+  | { type: "set-style"; id: string; style?: TopicStyle }
+  | { type: "patch-topic"; id: string; patch: TopicPatch }
   | { type: "set-note"; id: string; note: string }
   | { type: "toggle-collapse"; id?: string }
   | { type: "toggle-all-collapse" }
-  | { type: "reorder"; direction: -1 | 1 };
+  | { type: "reorder"; direction: -1 | 1 }
+  | { type: "add-relationship"; fromId: string; toId: string; text?: string }
+  | { type: "remove-relationship"; id: string }
+  | { type: "set-relationship-controls"; id: string; controlPoints?: Array<{ x: number; y: number }> }
+  | { type: "add-boundary"; topicIds: string[]; text?: string }
+  | { type: "remove-boundary"; id: string }
+  | { type: "add-summary"; parentId: string; text?: string }
+  | { type: "remove-summary"; parentId: string; id: string }
+  | { type: "add-callout"; parentId: string; text?: string }
+  | { type: "remove-callout"; parentId: string }
+  | { type: "add-floating"; x: number; y: number; text?: string }
+  | { type: "remove-floating"; id: string };
 
 export type ChartState = {
   document: NewMindDocument;
@@ -131,11 +184,43 @@ export class ChartStore {
   }
 
   private uniqueId(document: NewMindDocument): string {
+    const used = new Set<string>();
+    const visit = (node: NewMindNode): void => {
+      used.add(node.id);
+      if (node.callout) visit(node.callout);
+      node.children.forEach(visit);
+    };
+    visit(document.root);
+    for (const floating of activeSheet(document).floating ?? []) visit(floating);
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const id = this.idGenerator();
-      if (!findLocation(document.root, id)) return id;
+      if (!used.has(id)) return id;
     }
     throw new Error("无法生成唯一节点 ID");
+  }
+
+  private nextAuxId(document: NewMindDocument): string {
+    const used = new Set<string>();
+    for (const sheet of document.sheets ?? []) {
+      for (const relationship of sheet.relationships ?? []) used.add(relationship.id);
+      for (const boundary of sheet.boundaries ?? []) used.add(boundary.id);
+    }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const id = this.idGenerator();
+      if (!used.has(id)) return id;
+    }
+    throw new Error("无法生成唯一关系 ID");
+  }
+
+  private hasNode(document: NewMindDocument, id: string): boolean {
+    const visit = (node: NewMindNode): boolean =>
+      node.id === id || (node.callout ? visit(node.callout) : false) || node.children.some(visit);
+    if (visit(document.root)) return true;
+    return (activeSheet(document).floating ?? []).some(visit);
+  }
+
+  private nodeContains(node: NewMindNode, id: string): boolean {
+    return node.id === id || (node.callout ? this.nodeContains(node.callout, id) : false) || node.children.some((child) => this.nodeContains(child, id));
   }
 
   private reduce(state: ChartState, command: ChartCommand): ChartCommandResult {
@@ -180,9 +265,6 @@ export class ChartStore {
 
     const document = cloneDocument(state.document);
     const location = findLocation(document.root, state.selectedId);
-    if (!location && command.type !== "set-text" && command.type !== "set-note" && command.type !== "toggle-collapse") {
-      return unchanged();
-    }
 
     switch (command.type) {
       case "add-child": {
@@ -217,12 +299,215 @@ export class ChartStore {
         location.parent.children.splice(location.index, 1, ...promoted);
         return mutation(document, promoted[0]?.id ?? location.parent.id);
       }
+      case "add-sheet": {
+        const withSheets = ensureSheets(document);
+        const sheets = withSheets.sheets!;
+        const id = `sheet_${this.uniqueId(document)}`;
+        const root = createNode("中心主题", this.uniqueId(document));
+        const title = command.title?.trim() || `Sheet ${sheets.length + 1}`;
+        sheets.push({ id, title, root });
+        withSheets.activeSheetId = id;
+        withSheets.root = root;
+        return mutation(withSheets, root.id);
+      }
+      case "remove-sheet": {
+        if (!document.sheets || document.sheets.length <= 1) return unchanged();
+        const index = document.sheets.findIndex((sheet) => sheet.id === command.id);
+        if (index < 0) return unchanged();
+        document.sheets.splice(index, 1);
+        const active = document.sheets[Math.min(index, document.sheets.length - 1)]!;
+        document.activeSheetId = active.id;
+        document.root = active.root;
+        return mutation(document, active.root.id);
+      }
+      case "rename-sheet": {
+        if (!document.sheets) return unchanged();
+        const sheet = document.sheets.find((entry) => entry.id === command.id);
+        const title = command.title.trim();
+        if (!sheet || title.length === 0 || sheet.title === title) return unchanged();
+        sheet.title = title;
+        return mutation(document, state.selectedId);
+      }
+      case "select-sheet": {
+        if (!document.sheets) return unchanged();
+        const sheet = document.sheets.find((entry) => entry.id === command.id);
+        if (!sheet || document.activeSheetId === sheet.id) return unchanged();
+        document.activeSheetId = sheet.id;
+        document.root = sheet.root;
+        return {
+          state: { document, selectedId: sheet.root.id },
+          changed: true,
+          mutated: false,
+        };
+      }
+      case "apply-skeleton": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        if (command.id === null) {
+          if (sheet.theme === undefined) return unchanged();
+          delete sheet.theme;
+        } else {
+          if (sheet.theme?.skeleton === command.id && Object.keys(sheet.theme).length === 1) return unchanged();
+          sheet.theme = { skeleton: command.id };
+        }
+        return mutation(withSheets, state.selectedId);
+      }
+      case "set-theme": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        if (command.theme === null || command.theme === undefined) {
+          if (sheet.theme === undefined) return unchanged();
+          delete sheet.theme;
+          return mutation(withSheets, state.selectedId);
+        }
+        const next: ThemeSettings = { ...sheet.theme, ...command.theme };
+        if (next.branchPalette) next.branchPalette = [...next.branchPalette];
+        if (JSON.stringify(next) === JSON.stringify(sheet.theme ?? {})) return unchanged();
+        sheet.theme = next;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "set-structure": {
+        if (document.sheets) {
+          const sheet = activeSheet(document);
+          if ((sheet.structure ?? "logic-right") === command.structure) return unchanged();
+          if (command.structure === "logic-right") delete sheet.structure;
+          else sheet.structure = command.structure;
+        } else {
+          if ((document.structure ?? "logic-right") === command.structure) return unchanged();
+          if (command.structure === "logic-right") delete document.structure;
+          else document.structure = command.structure;
+        }
+        return mutation(document, state.selectedId);
+      }
+      case "set-compact": {
+        if (document.sheets) {
+          const sheet = activeSheet(document);
+          if ((sheet.compact === true) === command.compact) return unchanged();
+          if (command.compact) sheet.compact = true;
+          else delete sheet.compact;
+        } else {
+          if ((document.compact === true) === command.compact) return unchanged();
+          if (command.compact) document.compact = true;
+          else delete document.compact;
+        }
+        return mutation(document, state.selectedId);
+      }
+      case "delete-many": {
+        const ids = new Set(command.ids);
+        ids.delete(document.root.id);
+        if (ids.size === 0) return unchanged();
+        let removed = 0;
+        const prune = (parent: NewMindNode): void => {
+          parent.children = parent.children.filter((child) => {
+            if (ids.has(child.id)) {
+              removed += 1;
+              return false;
+            }
+            prune(child);
+            return true;
+          });
+        };
+        prune(document.root);
+        if (removed === 0) return unchanged();
+        const selectedId = ids.has(state.selectedId) ? document.root.id : state.selectedId;
+        return mutation(document, selectedId);
+      }
+      case "toggle-collapse-many": {
+        const targets = command.ids
+          .map((id) => findLocation(document.root, id)?.node)
+          .filter((node): node is NewMindNode => node !== undefined && node.children.length > 0);
+        if (targets.length === 0) return unchanged();
+        const collapse = command.collapsed ?? targets.some((node) => !node.collapsed);
+        let dirty = false;
+        for (const target of targets) {
+          if (collapse && !target.collapsed) {
+            target.collapsed = true;
+            dirty = true;
+          } else if (!collapse && target.collapsed) {
+            delete target.collapsed;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
+      case "set-style-many": {
+        const style = command.style && Object.keys(command.style).length > 0 ? { ...command.style } : undefined;
+        let dirty = false;
+        for (const id of command.ids) {
+          const target = findLocation(document.root, id)?.node;
+          if (!target) continue;
+          if (JSON.stringify(target.style ?? null) === JSON.stringify(style ?? null)) continue;
+          if (style) target.style = { ...style };
+          else delete target.style;
+          dirty = true;
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
+      case "move-node": {
+        const source = findLocation(document.root, command.id);
+        const targetParent = findLocation(document.root, command.parentId)?.node;
+        if (!source?.parent || !targetParent) return unchanged();
+        if (this.nodeContains(source.node, command.parentId)) return unchanged();
+        const oldParent = source.parent;
+        const oldIndex = source.index;
+        const [moved] = oldParent.children.splice(oldIndex, 1);
+        if (!moved) return unchanged();
+        let index = Math.max(0, Math.min(command.index, targetParent.children.length));
+        if (oldParent === targetParent && oldIndex < index) index -= 1;
+        targetParent.children.splice(index, 0, moved);
+        delete targetParent.collapsed;
+        return mutation(document, moved.id);
+      }
+      case "paste-subtrees": {
+        const parent = findLocation(document.root, command.parentId)?.node;
+        if (!parent || command.nodes.length === 0) return unchanged();
+        const inserted: NewMindNode[] = [];
+        for (const source of command.nodes) {
+          try {
+            // 先用 v2 校验器验证剪贴板内容，再重新分配 ID；position 只属于浮动主题，粘贴进树时剥掉。
+            const raw = JSON.parse(JSON.stringify(source)) as Record<string, unknown>;
+            delete raw.position;
+            const validated = validateDocument({ version: 2, root: raw as unknown as NewMindNode }).root;
+            const copy = cloneSubtreeWithFreshIds(validated, () => this.uniqueId(document));
+            inserted.push(copy);
+          } catch {
+            // 单条剪贴板内容不合法就跳过，不影响其它合法子树。
+          }
+        }
+        if (inserted.length === 0) return unchanged();
+        const index = parent.children.length;
+        parent.children.splice(index, 0, ...inserted);
+        delete parent.collapsed;
+        return mutation(document, inserted[0]!.id);
+      }
       case "insert-parent": {
         if (!location?.parent) return unchanged();
         const parent = createNode(defaultTextForDepth(location.depth), this.uniqueId(document));
         parent.children.push(location.node);
         location.parent.children[location.index] = parent;
         return mutation(document, parent.id, parent.id, true);
+      }
+      case "replace-text": {
+        const query = command.query;
+        if (query.length === 0) return unchanged();
+        let dirty = false;
+        const replaceIn = (node: NewMindNode): void => {
+          if (node.text.includes(query)) {
+            node.text = node.text.split(query).join(command.replacement);
+            delete node.spans;
+            dirty = true;
+          }
+          if (node.note?.includes(query)) {
+            node.note = node.note.split(query).join(command.replacement);
+            delete node.noteSpans;
+            dirty = true;
+          }
+          node.children.forEach(replaceIn);
+          if (node.callout) replaceIn(node.callout);
+        };
+        replaceIn(document.root);
+        for (const floating of activeSheet(document).floating ?? []) replaceIn(floating);
+        return dirty ? mutation(document, state.selectedId) : unchanged();
       }
       case "set-text": {
         // 空文本没有意义（节点会变成看不见的空框），直接当作没有修改。
@@ -232,15 +517,123 @@ export class ChartStore {
         const text = normalizeNewlines(command.text);
         if (target.text === text) return unchanged();
         target.text = text;
+        // 纯文本编辑会重写文字；旧的富文本分段已经对不上，必须一并清掉，
+        // 否则保存时 spans 拼接校验会失败。
+        delete target.spans;
         return mutation(document, state.selectedId);
+      }
+      case "set-spans": {
+        const target = findLocation(document.root, command.id)?.node;
+        if (!target) return unchanged();
+        const spans = command.spans?.map((span) => ({ ...span }));
+        if (spans && spans.map((span) => span.text).join("") !== target.text) {
+          throw new Error("spans 拼接结果必须与 text 完全一致");
+        }
+        if (JSON.stringify(target.spans ?? null) === JSON.stringify(spans ?? null)) return unchanged();
+        if (spans && spans.length > 0) target.spans = spans;
+        else delete target.spans;
+        return mutation(document, state.selectedId);
+      }
+      case "set-style": {
+        const target = findLocation(document.root, command.id)?.node;
+        if (!target) return unchanged();
+        const style = command.style ? { ...command.style } : undefined;
+        if (JSON.stringify(target.style ?? null) === JSON.stringify(style ?? null)) return unchanged();
+        if (style && Object.keys(style).length > 0) target.style = style;
+        else delete target.style;
+        return mutation(document, state.selectedId);
+      }
+      case "patch-topic": {
+        const target = findLocation(document.root, command.id)?.node;
+        if (!target) return unchanged();
+        const patch = command.patch;
+        let dirty = false;
+        if ("markers" in patch) {
+          const markers = patch.markers && patch.markers.length > 0 ? [...patch.markers] : undefined;
+          if (JSON.stringify(target.markers ?? null) !== JSON.stringify(markers ?? null)) {
+            if (markers) target.markers = markers;
+            else delete target.markers;
+            dirty = true;
+          }
+        }
+        if ("labels" in patch) {
+          const labels = patch.labels && patch.labels.length > 0 ? [...patch.labels] : undefined;
+          if (JSON.stringify(target.labels ?? null) !== JSON.stringify(labels ?? null)) {
+            if (labels) target.labels = labels;
+            else delete target.labels;
+            dirty = true;
+          }
+        }
+        if ("todo" in patch) {
+          const todo = patch.todo ?? undefined;
+          if (target.todo !== todo) {
+            if (todo === undefined) delete target.todo;
+            else target.todo = todo;
+            dirty = true;
+          }
+        }
+        if ("numbering" in patch) {
+          const numbering = patch.numbering ?? undefined;
+          if (JSON.stringify(target.numbering ?? null) !== JSON.stringify(numbering ?? null)) {
+            if (numbering === undefined) delete target.numbering;
+            else target.numbering = { ...numbering };
+            dirty = true;
+          }
+        }
+        if ("link" in patch) {
+          const link = patch.link ?? undefined;
+          if ((target.link ?? null) !== (link ?? null)) {
+            if (link === undefined) delete target.link;
+            else target.link = link;
+            dirty = true;
+          }
+        }
+        if ("image" in patch) {
+          const image = patch.image ?? undefined;
+          if (JSON.stringify(target.image ?? null) !== JSON.stringify(image ?? null)) {
+            if (image === undefined) delete target.image;
+            else target.image = { ...image };
+            dirty = true;
+          }
+        }
+        if ("attachment" in patch) {
+          const attachment = patch.attachment ?? undefined;
+          if (JSON.stringify(target.attachment ?? null) !== JSON.stringify(attachment ?? null)) {
+            if (attachment === undefined) delete target.attachment;
+            else target.attachment = { ...attachment };
+            dirty = true;
+          }
+        }
+        if ("audio" in patch) {
+          const audio = patch.audio ?? undefined;
+          if (JSON.stringify(target.audio ?? null) !== JSON.stringify(audio ?? null)) {
+            if (audio === undefined) delete target.audio;
+            else target.audio = { ...audio };
+            dirty = true;
+          }
+        }
+        if ("equation" in patch) {
+          const equation = patch.equation ?? undefined;
+          if ((target.equation ?? null) !== (equation ?? null)) {
+            if (equation === undefined) delete target.equation;
+            else target.equation = equation;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
       }
       case "set-note": {
         const target = findLocation(document.root, command.id)?.node;
         if (!target) return unchanged();
         const note = normalizeNewlines(command.note);
         if ((target.note ?? "") === note) return unchanged();
-        if (note === "") delete target.note;
-        else target.note = note;
+        if (note === "") {
+          delete target.note;
+          delete target.noteSpans;
+        } else {
+          target.note = note;
+          delete target.noteSpans;
+        }
         return mutation(document, state.selectedId);
       }
       case "toggle-collapse": {
@@ -272,6 +665,122 @@ export class ChartStore {
         const siblings = location.parent.children;
         [siblings[location.index], siblings[targetIndex]] = [siblings[targetIndex]!, siblings[location.index]!];
         return mutation(document, state.selectedId);
+      }
+      case "add-relationship": {
+        if (command.fromId === command.toId) return unchanged();
+        if (!this.hasNode(document, command.fromId) || !this.hasNode(document, command.toId)) return unchanged();
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const relationship: Relationship = {
+          id: this.nextAuxId(withSheets),
+          fromId: command.fromId,
+          toId: command.toId,
+        };
+        if (command.text) relationship.text = normalizeNewlines(command.text);
+        sheet.relationships = [...(sheet.relationships ?? []), relationship];
+        return mutation(withSheets, state.selectedId);
+      }
+      case "remove-relationship": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const next = (sheet.relationships ?? []).filter((item) => item.id !== command.id);
+        if (next.length === (sheet.relationships ?? []).length) return unchanged();
+        if (next.length > 0) sheet.relationships = next;
+        else delete sheet.relationships;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "set-relationship-controls": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const relationship = (sheet.relationships ?? []).find((item) => item.id === command.id);
+        if (!relationship) return unchanged();
+        const next = command.controlPoints?.map((point) => ({ x: point.x, y: point.y }));
+        if (next && (!next.every((point) => Number.isFinite(point.x) && Number.isFinite(point.y)) || next.length !== 2)) {
+          return unchanged();
+        }
+        const current = JSON.stringify(relationship.controlPoints ?? null);
+        const desired = JSON.stringify(next && next.length === 2 ? next : null);
+        if (current === desired) return unchanged();
+        if (next && next.length === 2) relationship.controlPoints = next;
+        else delete relationship.controlPoints;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "add-boundary": {
+        const topicIds = Array.from(new Set(command.topicIds)).filter((id) => this.hasNode(document, id));
+        if (topicIds.length === 0) return unchanged();
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const boundary: Boundary = { id: this.nextAuxId(withSheets), topicIds };
+        if (command.text) boundary.text = normalizeNewlines(command.text);
+        sheet.boundaries = [...(sheet.boundaries ?? []), boundary];
+        return mutation(withSheets, state.selectedId);
+      }
+      case "remove-boundary": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const next = (sheet.boundaries ?? []).filter((item) => item.id !== command.id);
+        if (next.length === (sheet.boundaries ?? []).length) return unchanged();
+        if (next.length > 0) sheet.boundaries = next;
+        else delete sheet.boundaries;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "add-summary": {
+        const target = findLocation(document.root, command.parentId)?.node;
+        if (!target || target.children.length === 0) return unchanged();
+        const withSheets = ensureSheets(document);
+        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        if (!parent || parent.children.length === 0) return unchanged();
+        const summary = {
+          id: this.nextAuxId(withSheets),
+          text: command.text ? normalizeNewlines(command.text) : "概要",
+          startIndex: 0,
+          endIndex: parent.children.length - 1,
+        };
+        parent.summaries = [...(parent.summaries ?? []), summary];
+        return mutation(withSheets, state.selectedId);
+      }
+      case "remove-summary": {
+        const withSheets = ensureSheets(document);
+        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        if (!parent) return unchanged();
+        const next = (parent.summaries ?? []).filter((item) => item.id !== command.id);
+        if (next.length === (parent.summaries ?? []).length) return unchanged();
+        if (next.length > 0) parent.summaries = next;
+        else delete parent.summaries;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "add-callout": {
+        const target = findLocation(document.root, command.parentId)?.node;
+        if (!target || target.callout !== undefined) return unchanged();
+        const withSheets = ensureSheets(document);
+        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        if (!parent) return unchanged();
+        parent.callout = createNode(command.text ?? "标注", this.uniqueId(withSheets));
+        return mutation(withSheets, state.selectedId);
+      }
+      case "remove-callout": {
+        const withSheets = ensureSheets(document);
+        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        if (!parent || parent.callout === undefined) return unchanged();
+        delete parent.callout;
+        return mutation(withSheets, state.selectedId);
+      }
+      case "add-floating": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const node = createNode(command.text ?? "浮动主题", this.uniqueId(withSheets));
+        node.position = { x: command.x, y: command.y };
+        sheet.floating = [...(sheet.floating ?? []), node];
+        return mutation(withSheets, node.id, node.id, true);
+      }
+      case "remove-floating": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const next = (sheet.floating ?? []).filter((item) => item.id !== command.id);
+        if (next.length === (sheet.floating ?? []).length) return unchanged();
+        if (next.length > 0) sheet.floating = next;
+        else delete sheet.floating;
+        return mutation(withSheets, activeSheet(withSheets).root.id);
       }
       default:
         return unchanged();

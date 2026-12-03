@@ -1,4 +1,7 @@
 node_modules/
 
+# 本地验收用的 Obsidian profile、vault 与临时导出
+tmp/
+
 # deck 预检的写权限探针
 .dsh-write-probe

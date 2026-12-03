@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
 import { parseNewMindMarkdown } from "../src/model/file-format";
-import { TFile } from "./support/obsidian-stub";
+import { TFile, Notice } from "./support/obsidian-stub";
 import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
 import type { TFile as ObsidianFile } from "obsidian";
@@ -19,6 +19,7 @@ type Harness = ReturnType<typeof createHarness>;
 
 function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   const files = new Map<string, string>([["逻辑图.md", diskText]]);
+  const backups = new Map<string, string>();
   const writes: string[] = [];
   const notices: string[] = [];
   const file = new TFile("逻辑图.md");
@@ -37,7 +38,12 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
     },
     create: async () => file,
     getAbstractFileByPath: () => null,
-    adapter: { exists: async () => false },
+    adapter: {
+      exists: async (path: string) => backups.has(path),
+      write: async (path: string, data: string) => {
+        backups.set(path, data);
+      },
+    },
   };
 
   // 真实 Obsidian 里 activeLeaf 会指向正在使用的叶子；替身默认如此，测试可以改 activeLeaf 模拟「切到别的标签页」。
@@ -66,7 +72,7 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   state.activeLeaf = leaf;
   view.file = file as unknown as ObsidianFile;
 
-  return { view, app, file, files, writes, notices, leaf, state };
+  return { view, app, file, files, backups, writes, notices, leaf, state };
 }
 
 function documentOf(view: NewMindView) {
@@ -337,6 +343,85 @@ describe("NewMindView 键盘编辑", () => {
   });
 });
 
+describe("NewMindView 拖拽反馈", () => {
+  function pointer(type: string, x: number, y: number): MouseEvent {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+    Object.defineProperty(event, "pointerId", { value: 1 });
+    return event;
+  }
+
+  it("拖动分支主题时显示幽灵卡片，拖动中心主题时改为平移画布", async () => {
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    Object.defineProperty(canvas, "setPointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "releasePointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "hasPointerCapture", { value: () => false });
+
+    const child = nodes(harness.view).find((node) => node.getAttribute("data-node-id") !== "root")!;
+    child.dispatchEvent(pointer("pointerdown", 100, 100));
+    canvas.dispatchEvent(pointer("pointermove", 130, 130));
+    const ghost = canvas.querySelector(".newmind-drag-ghost");
+    expect(ghost).not.toBeNull();
+    expect(ghost?.textContent).toBeTruthy();
+    canvas.dispatchEvent(pointer("pointerup", 130, 130));
+    expect(ghost?.getAttribute("style")).toContain("opacity: 0");
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect(canvas.querySelector(".newmind-drag-ghost")).toBeNull();
+
+    const root = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "root")!;
+    root.dispatchEvent(pointer("pointerdown", 100, 100));
+    expect(canvas.classList.contains("is-panning")).toBe(true);
+    canvas.dispatchEvent(pointer("pointerup", 100, 100));
+    expect(canvas.classList.contains("is-panning")).toBe(false);
+  });
+
+  it("以主题中线决定落到父级还是成为该主题的子级", () => {
+    const view = harness.view as unknown as {
+      viewport: { x: number; y: number; scale: number };
+      render: () => void;
+      layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
+      dropHintAt: (
+        x: number,
+        y: number,
+        dragId: string,
+      ) => { nodeId: string; mode: string } | null;
+    };
+    view.viewport = { x: 0, y: 0, scale: 1 };
+    view.render();
+    const node = view.layout.nodeById.get("topic-2")!;
+    expect(view.dropHintAt(node.centerX, node.centerY - 10, "topic-1")?.mode).toBe("before");
+    expect(view.dropHintAt(node.centerX, node.centerY + 10, "topic-1")?.mode).toBe("child");
+  });
+
+  it("keeps the drop hint alive anywhere beside the parent, not just near its box", () => {
+    const view = harness.view as unknown as {
+      viewport: { x: number; y: number; scale: number };
+      render: () => void;
+      layout: {
+        nodeById: Map<
+          string,
+          { id: string; x: number; y: number; width: number; height: number; childIds: string[] }
+        >;
+      };
+      dropHintAt: (
+        x: number,
+        y: number,
+        dragId: string,
+      ) => { nodeId: string; mode: string; index?: number } | null;
+    };
+    view.viewport = { x: 0, y: 0, scale: 1 };
+    view.render();
+    const root = view.layout.nodeById.get("root")!;
+    const children = root.childIds.map((id) => view.layout.nodeById.get(id)!);
+    const first = children[0]!;
+    const second = children[1]!;
+    const x = root.x + root.width + 24;
+    const y = (Math.max(first.y + first.height, second.y) + Math.min(first.y + first.height, second.y)) / 2;
+    const hint = view.dropHintAt(x, y, "topic-1-1");
+    expect(hint?.nodeId).toBe("root");
+    expect(hint?.mode).toBe("child");
+  });
+});
+
 describe("NewMindView 保存与冲突", () => {
   it("保存写出规范的整个专用文件", async () => {
     press(window, { key: "Tab" });
@@ -361,6 +446,51 @@ describe("NewMindView 保存与冲突", () => {
     const editor = editorOf(harness.view);
     expect(editor.hidden).toBe(false);
     expect(editor.value).toBe("子主题");
+  });
+
+  it("属性面板可切换标记、标签、待办与编号", async () => {
+    const panel = harness.view.containerEl.querySelector(".newmind-inspector") as HTMLElement;
+    expect(panel.hidden).toBe(false);
+
+    (panel.querySelector('[data-marker-id="star-red"]') as HTMLButtonElement).click();
+    let root = documentOf(harness.view).root;
+    expect(root.markers).toEqual(["star-red"]);
+
+    const input = panel.querySelector(".newmind-inspector-input") as HTMLInputElement;
+    input.value = "风险, 本周";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    root = documentOf(harness.view).root;
+    expect(root.labels).toEqual(["风险", "本周"]);
+
+    const checkbox = panel.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    checkbox.checked = true;
+    checkbox.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(documentOf(harness.view).root.todo).toBe(true);
+
+    const select = panel.querySelector("select") as HTMLSelectElement;
+    select.value = "roman";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(documentOf(harness.view).root.numbering).toEqual({ pattern: "roman" });
+
+    (panel.querySelector('[data-marker-id="star-red"]') as HTMLButtonElement).click();
+    expect(documentOf(harness.view).root.markers).toBeUndefined();
+  });
+
+  it("浮动格式栏给选中主题加粗并设置对齐", async () => {
+    press(window, { key: "ArrowRight" });
+    const bar = harness.view.containerEl.querySelector(".newmind-format-bar") as HTMLElement;
+    expect(bar.hidden).toBe(false);
+
+    const button = (label: string) =>
+      Array.from(bar.querySelectorAll("button")).find((entry) => entry.textContent === label)!;
+    button("B").click();
+    const document = documentOf(harness.view);
+    expect(document.root.children[0]!.spans).toEqual([{ text: "分支主题", bold: true }]);
+
+    button("右").click();
+    expect(documentOf(harness.view).root.children[0]!.style).toEqual({ align: "right" });
+    button("中").click();
+    expect(documentOf(harness.view).root.children[0]!.style).toBeUndefined();
   });
 
   it("备注角标可打开并再次编辑备注", async () => {
@@ -390,9 +520,45 @@ describe("NewMindView 保存与冲突", () => {
     expect(nodes(harness.view)).toHaveLength(8);
   });
 
+  it("右键结构动作通过视图方法写入概要、标注、外框与浮动主题", async () => {
+    harness.view.addSummary();
+    harness.view.addCallout();
+    harness.view.addBoundary();
+    harness.view.addFloating();
+
+    const document = documentOf(harness.view);
+    const sheet = document.sheets![0]!;
+    expect(sheet.root.summaries).toHaveLength(1);
+    expect(sheet.root.summaries![0]).toMatchObject({ text: "概要", startIndex: 0, endIndex: 3 });
+    expect(sheet.root.callout?.text).toBe("标注");
+    expect(sheet.boundaries?.[0]?.topicIds).toEqual(["root"]);
+    expect(sheet.floating).toHaveLength(1);
+    expect(sheet.floating![0]!.position).toBeDefined();
+    expect(nodes(harness.view).some((el) => el.getAttribute("data-node-id") === sheet.floating![0]!.id)).toBe(true);
+  });
+
   it("没有改动时不产生写入", async () => {
     await harness.view.save();
     expect(harness.writes).toHaveLength(0);
+  });
+
+  it("打开 v1 文件后首次保存先写 .bak 再升级为 v2", async () => {
+    const legacy = EXAMPLE.replace('"version": 2', '"version": 1');
+    Notice.messages.length = 0;
+    harness.files.set("逻辑图.md", legacy);
+    harness.view.setViewData(legacy, true);
+
+    await harness.view.save();
+    expect(harness.writes).toHaveLength(0);
+    expect(harness.backups.size).toBe(0);
+
+    press(window, { key: "Tab" });
+    await harness.view.save();
+    expect(harness.backups.get("逻辑图.md.bak")).toBe(legacy);
+    const written = harness.files.get("逻辑图.md")!;
+    const json = JSON.parse(written.split(/```json\r?\n/)[1]!.split(/\r?\n```/)[0]!);
+    expect(json.version).toBe(2);
+    expect(Notice.messages.some((message) => message.includes("升级为 v2"))).toBe(true);
   });
 
   it("冲突后可以显式选择用画布内容覆盖磁盘", async () => {
@@ -445,6 +611,8 @@ describe("NewMindView 在 Windows / Linux 上的快捷键", () => {
       "适应画布（Ctrl+Shift+0）",
       "回到中心主题（Ctrl+R）",
       "编辑备注（Ctrl+Alt+N / F2）",
+      "导入 .xmind",
+      "导出 .xmind",
     ]);
     expect(titles.join("")).not.toContain("⌘");
   });
@@ -485,6 +653,31 @@ describe("NewMindView 在 Windows / Linux 上的快捷键", () => {
     press(window, { key: "z", ctrlKey: true });
     press(window, { key: "y", ctrlKey: true });
     expect(count()).toBe(5);
+  });
+
+  it("Ctrl+F 打开查找，替换全部并支持过滤分支", () => {
+    press(window, { key: "f", ctrlKey: true });
+    const bar = win.view.containerEl.querySelector(".newmind-find-bar") as HTMLElement;
+    expect(bar.hidden).toBe(false);
+
+    const find = bar.querySelector('input[type="search"]') as HTMLInputElement;
+    find.value = "中心主题";
+    find.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(bar.querySelector(".newmind-find-count")?.textContent).toBe("1/1");
+
+    const filter = bar.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    filter.checked = true;
+    filter.dispatchEvent(new Event("change", { bubbles: true }));
+    const faded = Array.from(win.view.containerEl.querySelectorAll(".newmind-node")).some(
+      (node) => node.getAttribute("opacity") === "0.16",
+    );
+    expect(faded).toBe(true);
+
+    const replace = bar.querySelectorAll('input[type="text"]')[0] as HTMLInputElement;
+    replace.value = "核心";
+    const button = Array.from(bar.querySelectorAll("button")).find((entry) => entry.textContent === "替换全部")!;
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(documentOf(win.view).root.text).toBe("核心");
   });
 
   it("Ctrl+Enter 插入父主题", () => {
@@ -556,5 +749,26 @@ describe("NewMindView 备注", () => {
     buttons.find((button) => button.textContent === "保存备注")!.click();
     await harness.view.save();
     expect(harness.files.get("逻辑图.md")).toContain("备注内容");
+  });
+
+  it("多 Sheet：新建后出现 Tab，切换活动画布，保存为 sheets 数组", async () => {
+    harness.view.addSheet();
+    const tabs = () =>
+      Array.from(harness.view.containerEl.querySelectorAll(".newmind-sheet-tab")) as HTMLButtonElement[];
+    expect(tabs().map((tab) => tab.textContent)).toEqual(["Sheet 1", "Sheet 2"]);
+    expect(tabs()[1]!.classList.contains("is-active")).toBe(true);
+
+    const text = harness.view.getViewData();
+    const json = JSON.parse(/```json\n([\s\S]*?)\n```/.exec(text)![1]!) as Record<string, unknown>;
+    expect(json.root).toBeUndefined();
+    expect(Array.isArray(json.sheets)).toBe(true);
+    expect((json.sheets as unknown[]).length).toBe(2);
+
+    tabs()[0]!.click();
+    expect(tabs()[0]!.classList.contains("is-active")).toBe(true);
+    expect(documentOf(harness.view).root.text).toBe("中心主题");
+
+    await harness.view.save();
+    expect(harness.files.get("逻辑图.md")).toContain('"sheets"');
   });
 });

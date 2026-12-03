@@ -1,7 +1,7 @@
 {
   "name": "newmind-obsidian",
-  "version": "0.1.0",
-  "description": "XMind-style right-facing logic charts in dedicated Markdown files.",
+  "version": "2.0.0",
+  "description": "XMind 26-style mind maps in dedicated Obsidian Markdown files: rich text, markers, media, multi-sheet, themes, .xmind import/export.",
   "private": true,
   "type": "module",
   "scripts": {
@@ -28,5 +28,8 @@
     "typescript": "^7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "fflate": "^0.8.3"
   }
 }

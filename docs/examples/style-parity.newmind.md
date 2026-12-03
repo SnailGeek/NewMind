@@ -3,7 +3,7 @@ newmind: true
 ---
 ```json
 {
-  "version": 1,
+  "version": 2,
   "root": {
     "id": "root",
     "text": "中心主题",

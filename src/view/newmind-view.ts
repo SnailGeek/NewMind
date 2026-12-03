@@ -1,8 +1,30 @@
-import { Notice, Platform, TextFileView, setIcon, type WorkspaceLeaf } from "obsidian";
-import { ChartStore, type ChartCommand, type ChartCommandResult, type NavigationDirection } from "../model/chart-store";
-import { NewMindFormatError, normalizeNewlines, type NewMindDocument, type NewMindNode } from "../model/document";
-import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../model/file-format";
-import { buildScene, type ChartScene } from "../render/scene";
+import { Menu, Notice, Platform, TextFileView, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
+import {
+  ChartStore,
+  type ChartCommand,
+  type ChartCommandResult,
+  type NavigationDirection,
+  type TopicPatch,
+} from "../model/chart-store";
+import {
+  NewMindFormatError,
+  activeCompact,
+  activeSheet,
+  activeStructure,
+  normalizeNewlines,
+  type NewMindDocument,
+  type NewMindNode,
+  type NumberingPattern,
+  type StructureType,
+} from "../model/document";
+import { toggleMark, type RichTextMark } from "../model/rich-text";
+import {
+  THEME_SKELETONS,
+  resolveTheme,
+} from "../model/themes";
+import { MARKERS, MARKER_GROUPS } from "../model/markers";
+import { parseNewMindMarkdown, parseNewMindMarkdownDetailed, serializeNewMindMarkdown } from "../model/file-format";
+import { buildScene, relationshipCurve, type ChartScene } from "../render/scene";
 import { paintScene } from "../render/svg-painter";
 import {
   CANVAS_COLOR,
@@ -13,6 +35,14 @@ import {
   type MeasureText,
 } from "../layout/layout-chart";
 import { NoteModal } from "./note-modal";
+import { NotesOverviewModal } from "./notes-overview-modal";
+import { OutlinerModal } from "./outliner-modal";
+import { PitchModal } from "./pitch-modal";
+import { TextPromptModal } from "./media-modal";
+import { XMindFileModal } from "./xmind-file-modal";
+import { exportXMind, importXMind } from "../model/xmind";
+import { documentToMarkdown, documentToOpml, markdownToDocument, opmlToDocument } from "../model/outline-formats";
+import { chartToSvg, svgToPng } from "../render/svg-export";
 import {
   detectPlatform,
   matchShortcut,
@@ -29,6 +59,16 @@ const MIN_SCALE = 0.2;
 const MAX_SCALE = 3;
 const FIT_PADDING = 72;
 const PAN_STEP = 80;
+
+function findParent(node: NewMindNode, id: string): { parent: NewMindNode; index: number } | null {
+  const index = node.children.findIndex((child) => child.id === id);
+  if (index >= 0) return { parent: node, index };
+  for (const child of node.children) {
+    const found = findParent(child, id);
+    if (found) return found;
+  }
+  return null;
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -62,12 +102,49 @@ export class NewMindView extends TextFileView {
   private baseline = "";
   /** 最近一次读到/写下的磁盘原文，用于判断文件是否被外部改动。 */
   private diskText = "";
+  /** 当前文件来自 v1；第一次真正写盘前需要先留 .bak。 */
+  private legacyBackupPending = false;
   private error: { message: string; detail: string } | null = null;
   private conflictDiskText: string | null = null;
   private viewport: Viewport = { scale: 1, x: 0, y: 0 };
   private hoveredId: string | null = null;
   private editingId: string | null = null;
+  private relationshipSourceId: string | null = null;
+  private selectedRelationshipId: string | null = null;
+  private relationshipHandleDrag: { pointerId: number; relationshipId: string; index: number } | null = null;
+  private readonly selectedIds = new Set<string>();
+  private dragState:
+    | { pointerId: number; id: string; startX: number; startY: number; moved: boolean }
+    | null = null;
+  private dragGrabX = 0.5;
+  private dragGrabY = 0.5;
+  private dropHint: {
+    nodeId: string;
+    mode: "child" | "before" | "after";
+    index?: number;
+    pointer?: { x: number; y: number };
+  } | null = null;
+  private dragGhostEl: HTMLDivElement | null = null;
+  private dragGhostX = 0;
+  private dragGhostY = 0;
+  private dragGhostTargetX = 0;
+  private dragGhostTargetY = 0;
+  private dragGhostFrame = 0;
+  private dragGhostSettleTimer: number | null = null;
+  private marqueeState:
+    | { pointerId: number; startX: number; startY: number; currentX: number; currentY: number }
+    | null = null;
+  private clipboard: NewMindNode[] = [];
+  private findBarEl: HTMLElement | null = null;
+  private zenMode = false;
+  private findInputEl: HTMLInputElement | null = null;
+  private replaceInputEl: HTMLInputElement | null = null;
+  private findCountEl: HTMLElement | null = null;
+  private findFilterEl: HTMLInputElement | null = null;
+  private findMatches: string[] = [];
+  private findIndex = -1;
   private needsInitialFit = false;
+  private sheetBarEl: HTMLElement | null = null;
 
   private readonly measureText: MeasureText;
   private readonly platform: PlatformId;
@@ -75,6 +152,18 @@ export class NewMindView extends TextFileView {
   private svgEl: SVGSVGElement | null = null;
   private canvasEl: HTMLElement | null = null;
   private editorEl: HTMLTextAreaElement | null = null;
+  private formatBarEl: HTMLElement | null = null;
+  private inspectorEl: HTMLElement | null = null;
+  private labelsInputEl: HTMLInputElement | null = null;
+  private todoInputEl: HTMLInputElement | null = null;
+  private numberingSelectEl: HTMLSelectElement | null = null;
+  private structureSelectEl: HTMLSelectElement | null = null;
+  private compactInputEl: HTMLInputElement | null = null;
+  private skeletonSelectEl: HTMLSelectElement | null = null;
+  private fontFamilySelectEl: HTMLSelectElement | null = null;
+  private fontSizeInputEl: HTMLInputElement | null = null;
+  private lineWidthInputEl: HTMLInputElement | null = null;
+  private markerButtons = new Map<string, HTMLButtonElement>();
   private zoomLabelEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
   private bannerEl: HTMLElement | null = null;
@@ -146,8 +235,13 @@ export class NewMindView extends TextFileView {
     addTool("maximize", `适应画布（${hint("fit")}）`, () => this.fit());
     addTool("crosshair", `回到中心主题（${hint("center-root")}）`, () => this.centerRoot());
     this.noteButton = addTool("sticky-note", `编辑备注（${hint("open-note")}）`, () => this.openNote());
+    addTool("download", "导入 .xmind", () => void this.importXMindFile());
+    addTool("upload", "导出 .xmind", () => void this.exportXMindFile());
 
     this.statusEl = toolbar.createSpan({ cls: "newmind-status" });
+
+    const sheetBar = root.createDiv({ cls: "newmind-sheet-bar" });
+    this.sheetBarEl = sheetBar;
 
     const canvas = root.createDiv({ cls: "newmind-canvas-wrap" });
     this.canvasEl = canvas;
@@ -168,14 +262,63 @@ export class NewMindView extends TextFileView {
     editor.hidden = true;
     this.editorEl = editor;
 
+    const formatBar = canvas.createDiv({ cls: "newmind-format-bar" });
+    formatBar.hidden = true;
+    this.formatBarEl = formatBar;
+    this.registerDomEvent(formatBar, "mousedown", (event) => event.preventDefault());
+    this.registerDomEvent(formatBar, "pointerdown", (event) => event.stopPropagation());
+    const addFormat = (label: string, title: string, onClick: () => void): HTMLButtonElement => {
+      const button = formatBar.createEl("button", {
+        cls: "newmind-format-button",
+        text: label,
+        attr: { type: "button", title, "aria-label": title },
+      });
+      button.tabIndex = -1;
+      this.registerDomEvent(button, "click", (event) => {
+        event.preventDefault();
+        onClick();
+      });
+      return button;
+    };
+    addFormat("B", "粗体（Ctrl/Cmd+B）", () => this.applyRichMark({ bold: true }));
+    addFormat("I", "斜体（Ctrl/Cmd+I）", () => this.applyRichMark({ italic: true }));
+    addFormat("U", "下划线（Ctrl/Cmd+U）", () => this.applyRichMark({ underline: true }));
+    addFormat("S", "删除线", () => this.applyRichMark({ strike: true }));
+    for (const [color, name] of [
+      ["#FFFFFF", "白色"],
+      ["#F22916", "红色"],
+      ["#F2B804", "黄色"],
+      ["#233ED9", "蓝色"],
+      ["#2E9E5B", "绿色"],
+    ] as const) {
+      const swatch = addFormat("", `文字颜色：${name}`, () => this.applyRichMark({ color }));
+      swatch.style.background = color;
+      swatch.addClass("newmind-format-swatch");
+    }
+    addFormat("默认色", "恢复默认文字颜色", () => this.applyRichMark({ color: undefined }));
+    addFormat("左", "左对齐", () => this.applyAlign("left"));
+    addFormat("中", "居中", () => this.applyAlign("center"));
+    addFormat("右", "右对齐", () => this.applyAlign("right"));
+
+    this.buildInspector(canvas);
+    this.buildFindBar(canvas);
+
     this.buildBanner(root);
     this.buildErrorPanel(root);
 
     this.registerDomEvent(canvas, "pointerdown", (event) => this.onPointerDown(event));
     this.registerDomEvent(canvas, "pointermove", (event) => this.onPointerMove(event));
     this.registerDomEvent(canvas, "pointerup", (event) => this.onPointerUp(event));
-    this.registerDomEvent(canvas, "pointercancel", () => this.endPan());
+    this.registerDomEvent(canvas, "pointercancel", () => {
+      this.dragState = null;
+      this.marqueeState = null;
+      this.dropHint = null;
+      this.hideDragGhost();
+      this.endPan();
+      this.render();
+    });
     this.registerDomEvent(canvas, "dblclick", (event) => this.onDoubleClick(event));
+    this.registerDomEvent(canvas, "contextmenu", (event) => this.onContextMenu(event));
     this.registerDomEvent(
       canvas,
       "wheel",
@@ -212,6 +355,7 @@ export class NewMindView extends TextFileView {
   }
 
   protected async onClose(): Promise<void> {
+    this.hideDragGhost();
     this.rootEl?.remove();
     this.rootEl = null;
     this.svgEl = null;
@@ -220,6 +364,7 @@ export class NewMindView extends TextFileView {
   }
 
   clear(): void {
+    this.hideDragGhost();
     this.store = null;
     this.layout = null;
     this.error = null;
@@ -231,6 +376,8 @@ export class NewMindView extends TextFileView {
     this.viewport = { scale: 1, x: 0, y: 0 };
     this.svgEl?.replaceChildren();
     this.setEditorVisible(false);
+    if (this.formatBarEl) this.formatBarEl.hidden = true;
+    if (this.inspectorEl) this.inspectorEl.hidden = true;
     this.showBanner(null);
     this.showError(null);
     this.updateStatus();
@@ -273,9 +420,11 @@ export class NewMindView extends TextFileView {
     }
 
     try {
-      const document = parseNewMindMarkdown(data);
+      const parsed = parseNewMindMarkdownDetailed(data);
+      const document = parsed.document;
       const firstLoad = this.store === null;
       this.store = new ChartStore(document, undefined);
+      this.legacyBackupPending = parsed.sourceVersion === 1;
       this.store.subscribe(() => {
         this.render();
         this.requestSave();
@@ -291,6 +440,7 @@ export class NewMindView extends TextFileView {
     } catch (error) {
       this.store = null;
       this.layout = null;
+      this.legacyBackupPending = false;
       this.baseline = data;
       this.diskText = data;
       this.error = describeFormatError(error);
@@ -310,6 +460,11 @@ export class NewMindView extends TextFileView {
       return;
     }
     if (this.conflictDiskText !== null) {
+      if (clear) this.clear();
+      return;
+    }
+
+    if (this.legacyBackupPending && !(await this.ensureLegacyBackup(file.path))) {
       if (clear) this.clear();
       return;
     }
@@ -340,8 +495,26 @@ export class NewMindView extends TextFileView {
     this.baseline = payload;
     this.diskText = payload;
     this.data = payload;
+    if (this.legacyBackupPending) {
+      this.legacyBackupPending = false;
+      new Notice(`NewMind 已把这张 v1 图升级为 v2，原文件备份为 ${file.path}.bak`);
+    }
     this.updateStatus();
     if (clear) this.clear();
+  }
+
+  private async ensureLegacyBackup(path: string): Promise<boolean> {
+    const backupPath = `${path}.bak`;
+    try {
+      // 已经存在就不覆盖：它可能保存着更早的 v1 原文。
+      if (!(await this.app.vault.adapter.exists(backupPath))) {
+        await this.app.vault.adapter.write(backupPath, this.diskText);
+      }
+      return true;
+    } catch (error) {
+      new Notice(`NewMind 无法创建 v1 备份（${backupPath}）：${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   }
 
   private sameDocument(diskText: string, canonical: string): boolean {
@@ -452,23 +625,37 @@ export class NewMindView extends TextFileView {
   }
 
   private render(): void {
+    this.renderSheetTabs();
     const store = this.store;
     if (!store) {
       this.svgEl?.replaceChildren();
+      if (this.formatBarEl) this.formatBarEl.hidden = true;
+      if (this.inspectorEl) this.inspectorEl.hidden = true;
       this.updateStatus();
       return;
     }
     this.layout = layoutChart(store.getState().document, this.measureText);
-    if (this.needsInitialFit) {
+    if (this.needsInitialFit && (this.canvasEl?.clientWidth ?? 0) > 0 && (this.canvasEl?.clientHeight ?? 0) > 0) {
       this.needsInitialFit = false;
       this.fitViewport();
     }
     const scene = buildScene(this.layout, {
-      selectedId: store.getState().selectedId,
+      selectedId: this.selectedRelationshipId ? null : store.getState().selectedId,
+      selectedIds: this.selectedRelationshipId ? [] : [...this.selectedIds],
       hoveredId: this.hoveredId,
       editingId: this.editingId,
+      dropHint: this.dropHint,
+      marquee: this.marqueeRect(),
+      dimmedIds: this.findDimmedIds(),
+      selectedRelationshipId: this.selectedRelationshipId,
+      draggedId: this.dragState?.moved ? this.dragState.id : null,
     });
+    for (const image of scene.images) {
+      if (!/^https?:\/\//i.test(image.href)) image.href = this.resolveResource(image.href);
+    }
     this.paint(scene);
+    this.positionFormatBar();
+    this.syncInspector();
     this.syncEditor();
     this.updateStatus();
   }
@@ -545,7 +732,8 @@ export class NewMindView extends TextFileView {
       return;
     }
     const payload = serializeNewMindMarkdown(this.store.getState().document);
-    this.statusEl.textContent = payload === this.baseline ? "已保存" : "未保存的更改";
+    const count = this.allNodes().length;
+    this.statusEl.textContent = `${payload === this.baseline ? "已保存" : "未保存的更改"} · ${count} 个主题`;
   }
 
   /** 命令面板也走这条路：内部快捷键与 Obsidian 命令必须完全同一套行为。 */
@@ -553,6 +741,7 @@ export class NewMindView extends TextFileView {
     const store = this.store;
     if (!store) return null;
     if (this.editingId) this.commitEdit();
+    if (command.type !== "select") this.selectedIds.clear();
     const result = store.execute(command);
     if (result.changed) {
       if (result.editNodeId) this.startEdit(result.editNodeId, result.editSelectAll === true);
@@ -562,8 +751,860 @@ export class NewMindView extends TextFileView {
     return result;
   }
 
-  private commitText(id: string, text: string): void {
+  private applyRichMark(mark: RichTextMark): void {
     const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const target = findNode(store.getState().document.root, id);
+    if (!target) return;
+    let start = 0;
+    let end = target.text.length;
+    if (this.editingId === id && this.editorEl) {
+      const selectionStart = this.editorEl.selectionStart;
+      const selectionEnd = this.editorEl.selectionEnd;
+      if (selectionEnd > selectionStart) {
+        start = selectionStart;
+        end = selectionEnd;
+      }
+    }
+    const spans = toggleMark(target.spans, target.text, start, end, mark);
+    const command = spans === undefined ? { type: "set-spans" as const, id } : { type: "set-spans" as const, id, spans };
+    if (!store.execute(command).changed) return;
+    this.render();
+    if (this.editingId === id && this.editorEl) {
+      this.editorEl.focus({ preventScroll: true });
+      this.editorEl.setSelectionRange(start, end);
+    }
+  }
+
+  private applyAlign(align: "left" | "center" | "right"): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const target = findNode(store.getState().document.root, id);
+    if (!target) return;
+    const style = { ...(target.style ?? {}) };
+    if (align === "center") delete style.align;
+    else style.align = align;
+    store.execute({ type: "set-style", id, style });
+    this.render();
+  }
+
+  private positionFormatBar(): void {
+    const bar = this.formatBarEl;
+    const canvas = this.canvasEl;
+    if (!bar || !canvas) return;
+    const store = this.store;
+    const node = store ? this.layout?.nodeById.get(store.getState().selectedId) : null;
+    if (!node || this.error) {
+      bar.hidden = true;
+      return;
+    }
+    const scale = this.viewport.scale;
+    const left = node.centerX * scale + this.viewport.x;
+    const top = node.y * scale + this.viewport.y - 10;
+    bar.hidden = false;
+    bar.style.left = `${Math.max(96, Math.min(left, canvas.clientWidth - 96))}px`;
+    bar.style.top = `${Math.max(48, top)}px`;
+  }
+
+  private buildInspector(canvas: HTMLElement): void {
+    const panel = canvas.createDiv({ cls: "newmind-inspector" });
+    panel.hidden = true;
+    this.inspectorEl = panel;
+    this.registerDomEvent(panel, "pointerdown", (event) => event.stopPropagation());
+    this.registerDomEvent(panel, "mousedown", (event) => event.stopPropagation());
+
+    panel.createDiv({ cls: "newmind-inspector-title", text: "主题属性" });
+
+    for (const { group, title } of MARKER_GROUPS) {
+      const section = panel.createDiv({ cls: "newmind-inspector-section" });
+      section.createDiv({ cls: "newmind-inspector-label", text: title });
+      const grid = section.createDiv({ cls: "newmind-marker-grid" });
+      for (const marker of MARKERS.filter((entry) => entry.group === group)) {
+        const button = grid.createEl("button", {
+          cls: "newmind-marker-button",
+          text: marker.label,
+          attr: { type: "button", title: marker.title, "aria-label": marker.title },
+        });
+        button.style.color = marker.color;
+        button.dataset.markerId = marker.id;
+        this.markerButtons.set(marker.id, button);
+        this.registerDomEvent(button, "click", (event) => {
+          event.preventDefault();
+          this.toggleMarker(marker.id);
+        });
+      }
+    }
+
+    const labelsSection = panel.createDiv({ cls: "newmind-inspector-section" });
+    labelsSection.createDiv({ cls: "newmind-inspector-label", text: "标签" });
+    const labelsRow = labelsSection.createDiv({ cls: "newmind-inspector-row" });
+    this.labelsInputEl = labelsRow.createEl("input", {
+      cls: "newmind-inspector-input",
+      attr: { type: "text", placeholder: "用逗号分隔", "aria-label": "主题标签" },
+    });
+    const applyLabels = (): void => {
+      const value = this.labelsInputEl?.value ?? "";
+      const labels = value
+        .split(/[,，]/)
+        .map((label) => label.trim())
+        .filter((label, index, all) => label !== "" && all.indexOf(label) === index);
+      this.patchSelected({ labels: labels.length > 0 ? labels : null });
+    };
+    const labelsButton = labelsRow.createEl("button", {
+      cls: "newmind-inspector-button",
+      text: "应用",
+      attr: { type: "button" },
+    });
+    this.registerDomEvent(labelsButton, "click", (event) => {
+      event.preventDefault();
+      applyLabels();
+    });
+    this.registerDomEvent(this.labelsInputEl, "keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        applyLabels();
+      }
+    });
+
+    const todoSection = panel.createDiv({ cls: "newmind-inspector-section" });
+    todoSection.createDiv({ cls: "newmind-inspector-label", text: "待办" });
+    const todoRow = todoSection.createDiv({ cls: "newmind-inspector-row" });
+    const todoLabel = todoRow.createEl("label", { cls: "newmind-inspector-check" });
+    this.todoInputEl = todoLabel.createEl("input", { attr: { type: "checkbox" } });
+    todoLabel.createSpan({ text: "已完成" });
+    this.registerDomEvent(this.todoInputEl, "change", () => {
+      this.patchSelected({ todo: this.todoInputEl?.checked === true });
+    });
+    const clearTodo = todoRow.createEl("button", {
+      cls: "newmind-inspector-button",
+      text: "清除",
+      attr: { type: "button" },
+    });
+    this.registerDomEvent(clearTodo, "click", (event) => {
+      event.preventDefault();
+      this.patchSelected({ todo: null });
+    });
+
+    const numberingSection = panel.createDiv({ cls: "newmind-inspector-section" });
+    numberingSection.createDiv({ cls: "newmind-inspector-label", text: "子主题编号" });
+    this.numberingSelectEl = numberingSection.createEl("select", {
+      cls: "newmind-inspector-select",
+      attr: { "aria-label": "子主题编号" },
+    });
+    for (const [value, label] of [
+      ["none", "无"],
+      ["arabic", "1, 2, 3"],
+      ["alpha", "A, B, C"],
+      ["roman", "I, II, III"],
+    ] as const) {
+      this.numberingSelectEl.createEl("option", { value, text: label });
+    }
+    this.registerDomEvent(this.numberingSelectEl, "change", () => {
+      const pattern = (this.numberingSelectEl?.value ?? "none") as NumberingPattern;
+      this.patchSelected({ numbering: pattern === "none" ? null : { pattern } });
+    });
+
+    const structureSection = panel.createDiv({ cls: "newmind-inspector-section" });
+    structureSection.createDiv({ cls: "newmind-inspector-label", text: "画布结构" });
+    this.structureSelectEl = structureSection.createEl("select", {
+      cls: "newmind-inspector-select",
+      attr: { "aria-label": "画布结构" },
+    });
+    for (const [value, label] of [
+      ["logic-right", "逻辑图（向右）"],
+      ["logic-left", "逻辑图（向左）"],
+      ["mindmap", "思维导图"],
+      ["org-down", "组织结构图（向下）"],
+    ] as const) {
+      this.structureSelectEl.createEl("option", { value, text: label });
+    }
+    this.registerDomEvent(this.structureSelectEl, "change", () => {
+      const structure = (this.structureSelectEl?.value ?? "logic-right") as StructureType;
+      if (this.store) this.store.execute({ type: "set-structure", structure });
+    });
+
+    const compactRow = structureSection.createDiv({ cls: "newmind-inspector-row" });
+    const compactLabel = compactRow.createEl("label", { cls: "newmind-inspector-check" });
+    this.compactInputEl = compactLabel.createEl("input", { attr: { type: "checkbox" } });
+    compactLabel.createSpan({ text: "紧凑布局" });
+    this.registerDomEvent(this.compactInputEl, "change", () => {
+      if (this.store) this.store.execute({ type: "set-compact", compact: this.compactInputEl?.checked === true });
+    });
+
+    const themeSection = panel.createDiv({ cls: "newmind-inspector-section" });
+    themeSection.createDiv({ cls: "newmind-inspector-label", text: "主题骨架" });
+    this.skeletonSelectEl = themeSection.createEl("select", {
+      cls: "newmind-inspector-select",
+      attr: { "aria-label": "主题骨架" },
+    });
+    this.skeletonSelectEl.createEl("option", { value: "", text: "默认（经典深色）" });
+    for (const skeleton of THEME_SKELETONS) {
+      this.skeletonSelectEl.createEl("option", { value: skeleton.id, text: skeleton.name });
+    }
+    this.registerDomEvent(this.skeletonSelectEl, "change", () => {
+      const id = this.skeletonSelectEl?.value ?? "";
+      if (!this.store) return;
+      this.store.execute({ type: "apply-skeleton", id: id.length === 0 ? null : id });
+      this.render();
+    });
+
+    const fontRow = themeSection.createDiv({ cls: "newmind-inspector-row" });
+    this.fontFamilySelectEl = fontRow.createEl("select", {
+      cls: "newmind-inspector-select",
+      attr: { "aria-label": "全局字体" },
+    });
+    for (const [value, label] of [
+      ["", "默认字体"],
+      ["serif", "衬线字体"],
+      ["monospace", "等宽字体"],
+    ] as const) {
+      this.fontFamilySelectEl.createEl("option", { value, text: label });
+    }
+    this.registerDomEvent(this.fontFamilySelectEl, "change", () => {
+      const family = this.fontFamilySelectEl?.value ?? "";
+      if (!this.store) return;
+      this.store.execute({
+        type: "set-theme",
+        theme: {
+          fontFamily:
+            family.length === 0 ? 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif' : family,
+        },
+      });
+      this.render();
+    });
+
+    const sizeRow = themeSection.createDiv({ cls: "newmind-inspector-row" });
+    sizeRow.createSpan({ cls: "newmind-inspector-hint", text: "中心字号" });
+    this.fontSizeInputEl = sizeRow.createEl("input", {
+      cls: "newmind-inspector-input",
+      attr: { type: "number", min: "24", max: "140", step: "2", "aria-label": "中心字号" },
+    });
+    this.registerDomEvent(this.fontSizeInputEl, "change", () => {
+      const value = Number(this.fontSizeInputEl?.value);
+      if (!this.store || !Number.isFinite(value)) return;
+      this.store.execute({ type: "set-theme", theme: { fontSize: value } });
+      this.render();
+    });
+
+    const lineRow = themeSection.createDiv({ cls: "newmind-inspector-row" });
+    lineRow.createSpan({ cls: "newmind-inspector-hint", text: "分支线宽" });
+    this.lineWidthInputEl = lineRow.createEl("input", {
+      cls: "newmind-inspector-input",
+      attr: { type: "number", min: "1", max: "12", step: "1", "aria-label": "分支线宽" },
+    });
+    this.registerDomEvent(this.lineWidthInputEl, "change", () => {
+      const value = Number(this.lineWidthInputEl?.value);
+      if (!this.store || !Number.isFinite(value)) return;
+      this.store.execute({ type: "set-theme", theme: { lineWidth: value } });
+      this.render();
+    });
+  }
+
+  private buildFindBar(canvas: HTMLElement): void {
+    const bar = canvas.createDiv({ cls: "newmind-find-bar" });
+    bar.hidden = true;
+    this.findBarEl = bar;
+    this.registerDomEvent(bar, "pointerdown", (event) => event.stopPropagation());
+    this.registerDomEvent(bar, "mousedown", (event) => event.stopPropagation());
+
+    this.findInputEl = bar.createEl("input", {
+      cls: "newmind-find-input",
+      attr: { type: "search", placeholder: "查找主题或备注", "aria-label": "查找主题或备注" },
+    });
+    this.findCountEl = bar.createSpan({ cls: "newmind-find-count", text: "0/0" });
+    const addButton = (label: string, title: string, onClick: () => void): void => {
+      const button = bar.createEl("button", {
+        cls: "newmind-find-button",
+        text: label,
+        attr: { type: "button", title, "aria-label": title },
+      });
+      this.registerDomEvent(button, "click", (event) => {
+        event.preventDefault();
+        onClick();
+      });
+    };
+    addButton("上一个", "上一个匹配", () => this.jumpFind(-1));
+    addButton("下一个", "下一个匹配", () => this.jumpFind(1));
+    this.replaceInputEl = bar.createEl("input", {
+      cls: "newmind-find-input",
+      attr: { type: "text", placeholder: "替换为", "aria-label": "替换为" },
+    });
+    addButton("替换全部", "替换所有匹配", () => this.replaceAll());
+
+    const filterLabel = bar.createEl("label", { cls: "newmind-find-filter" });
+    this.findFilterEl = filterLabel.createEl("input", { attr: { type: "checkbox" } });
+    filterLabel.createSpan({ text: "仅显示匹配分支" });
+    this.registerDomEvent(this.findFilterEl, "change", () => this.refreshFind(false));
+    addButton("关闭", "关闭查找", () => this.closeFind());
+
+    this.registerDomEvent(this.findInputEl, "input", () => this.refreshFind(true));
+    this.registerDomEvent(this.findInputEl, "keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.jumpFind(event.shiftKey ? -1 : 1);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.closeFind();
+      }
+    });
+    this.registerDomEvent(this.replaceInputEl, "keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.replaceAll();
+      }
+    });
+  }
+
+  openFind(): void {
+    const bar = this.findBarEl;
+    if (!bar) return;
+    bar.hidden = false;
+    this.findInputEl?.focus();
+    this.findInputEl?.select();
+  }
+
+  openNotesOverview(): void {
+    const entries = this.allNodes()
+      .filter((node) => (node.note ?? "").trim() !== "")
+      .map((node) => ({ id: node.id, title: node.text.split("\n")[0] ?? node.text, note: node.note ?? "" }));
+    new NotesOverviewModal(this.app, entries, (id) => {
+      this.runCommand({ type: "select", id });
+      this.ensureVisible(id);
+    }).open();
+  }
+
+  importXMindFile(): void {
+    const files = this.app.vault
+      .getFiles()
+      .filter((file) => file.extension.toLowerCase() === "xmind")
+      .sort((left, right) => left.path.localeCompare(right.path));
+    if (files.length === 0) {
+      new Notice("vault 里没有 .xmind 文件。");
+      return;
+    }
+    new XMindFileModal(this.app, files, (file) => void this.importFromXMind(file)).open();
+  }
+
+  private async importFromXMind(file: TFile): Promise<void> {
+    try {
+      const bytes = new Uint8Array(await this.app.vault.adapter.readBinary(file.path));
+      const folder = file.parent?.path ?? "";
+      const assetFolder = [folder, "newmind-assets", file.basename].filter((part) => part !== "").join("/");
+      const result = importXMind(bytes, (src) => {
+        const name = src.split("/").pop() ?? "resource.bin";
+        return `${assetFolder}/${name}`;
+      });
+      if (result.resources.length > 0) {
+        try {
+          await this.app.vault.createFolder(assetFolder);
+        } catch {
+          // 目录已存在。
+        }
+        for (const resource of result.resources) {
+          await this.app.vault.adapter.writeBinary(resource.src, resource.bytes.slice().buffer);
+        }
+      }
+      let path = [folder, `${file.basename}.md`].filter((part) => part !== "").join("/");
+      let suffix = 2;
+      while (await this.app.vault.adapter.exists(path)) {
+        path = [folder, `${file.basename} ${suffix}.md`].filter((part) => part !== "").join("/");
+        suffix += 1;
+      }
+      const created = await this.app.vault.create(path, serializeNewMindMarkdown(result.document));
+      const warning = result.warnings.length > 0 ? `；${result.warnings.slice(0, 3).join("；")}` : "";
+      new Notice(`已导入 ${result.document.sheets?.length ?? 1} 张画布${warning}`);
+      await this.app.workspace.getLeaf(false).openFile(created);
+    } catch (error) {
+      new Notice(`导入 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  async exportXMindFile(): Promise<void> {
+    const file = this.file;
+    const document = this.store?.getState().document;
+    if (!file || !document) return;
+    try {
+      const bytes = await exportXMind(document, {
+        appVersion: "0.1.0",
+        loadResource: async (src) => {
+          if (/^https?:/i.test(src) || src.startsWith("xap:")) return undefined;
+          try {
+            return new Uint8Array(await this.app.vault.adapter.readBinary(src));
+          } catch {
+            return undefined;
+          }
+        },
+      });
+      const target = file.path.replace(/\.md$/i, "") + ".xmind";
+      await this.app.vault.adapter.writeBinary(target, bytes.slice().buffer);
+      new Notice(`已导出 ${target}`);
+    } catch (error) {
+      new Notice(`导出 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private exportBasePath(): string | null {
+    const file = this.file;
+    if (!file) return null;
+    return file.path.replace(/\.md$/i, "");
+  }
+
+  private exportChartSvg(): ReturnType<typeof chartToSvg> | null {
+    const document = this.store?.getState().document;
+    if (!document) return null;
+    const layout = layoutChart(document, this.measureText);
+    const scene = buildScene(layout, { selectedId: null });
+    return chartToSvg(layout, scene);
+  }
+
+  async exportMarkdownFile(): Promise<void> {
+    const document = this.store?.getState().document;
+    const base = this.exportBasePath();
+    if (!document || !base) return;
+    const target = `${base}.outline.md`;
+    await this.app.vault.adapter.write(target, documentToMarkdown(document));
+    new Notice(`已导出 Markdown 大纲：${target}`);
+  }
+
+  async exportOpmlFile(): Promise<void> {
+    const document = this.store?.getState().document;
+    const base = this.exportBasePath();
+    if (!document || !base) return;
+    const target = `${base}.opml`;
+    await this.app.vault.adapter.write(target, documentToOpml(document));
+    new Notice(`已导出 OPML：${target}`);
+  }
+
+  async exportSvgFile(): Promise<void> {
+    const base = this.exportBasePath();
+    const svg = this.exportChartSvg();
+    if (!base || !svg) return;
+    const target = `${base}.svg`;
+    await this.app.vault.adapter.write(target, svg.markup);
+    new Notice(`已导出 SVG：${target}`);
+  }
+
+  async exportPngFile(): Promise<void> {
+    const base = this.exportBasePath();
+    const svg = this.exportChartSvg();
+    if (!base || !svg) return;
+    try {
+      const bytes = await svgToPng(svg.markup, svg.width, svg.height);
+      const target = `${base}.png`;
+      await this.app.vault.adapter.writeBinary(target, bytes.slice().buffer);
+      new Notice(`已导出 PNG：${target}`);
+    } catch (error) {
+      new Notice(`导出 PNG 失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  printChart(): void {
+    const svg = this.exportChartSvg();
+    if (!svg) return;
+    const printWindow = window.open("", "_blank");
+    if (!printWindow) {
+      new Notice("浏览器拦截了打印窗口，请允许弹窗后重试。");
+      return;
+    }
+    printWindow.document.write(
+      `<!doctype html><html><head><meta charset="utf-8"><title>NewMind</title>` +
+        `<style>@page{margin:12mm}body{margin:0;display:flex;align-items:center;justify-content:center}` +
+        `svg{max-width:100%;height:auto}</style></head><body>${svg.markup}</body></html>`,
+    );
+    printWindow.document.close();
+    printWindow.focus();
+    window.setTimeout(() => printWindow.print(), 150);
+  }
+
+  importOutlineFile(extension: "md" | "opml"): void {
+    const files = this.app.vault
+      .getFiles()
+      .filter((file) => file.extension.toLowerCase() === extension)
+      .sort((left, right) => left.path.localeCompare(right.path));
+    if (files.length === 0) {
+      new Notice(`vault 里没有 .${extension} 文件。`);
+      return;
+    }
+    const label = extension === "md" ? "Markdown 大纲" : "OPML 大纲";
+    new XMindFileModal(
+      this.app,
+      files,
+      (file) => void this.importOutline(file, extension),
+      `导入 ${label}`,
+      `搜索 vault 中的 .${extension} 文件`,
+    ).open();
+  }
+
+  private async importOutline(file: TFile, extension: "md" | "opml"): Promise<void> {
+    try {
+      const text = await this.app.vault.adapter.read(file.path);
+      const result = extension === "md" ? markdownToDocument(text) : opmlToDocument(text);
+      const folder = file.parent?.path ?? "";
+      let path = [folder, `${file.basename}.md`].filter((part) => part !== "").join("/");
+      let suffix = 2;
+      while (await this.app.vault.adapter.exists(path)) {
+        path = [folder, `${file.basename} ${suffix}.md`].filter((part) => part !== "").join("/");
+        suffix += 1;
+      }
+      const created = await this.app.vault.create(path, serializeNewMindMarkdown(result.document));
+      const warning = result.warnings.length > 0 ? `；${result.warnings.slice(0, 3).join("；")}` : "";
+      new Notice(`已导入大纲${warning}`);
+      await this.app.workspace.getLeaf(false).openFile(created);
+    } catch (error) {
+      new Notice(`导入大纲失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  openOutliner(): void {
+    if (!this.store) return;
+    new OutlinerModal(this.app, this.store, () => {
+      this.render();
+    }).open();
+  }
+
+  startPitch(): void {
+    if (!this.store) return;
+    new PitchModal(this.app, this.store).open();
+  }
+
+  toggleZen(): void {
+    this.zenMode = !this.zenMode;
+    this.rootEl?.toggleClass("newmind-zen", this.zenMode);
+    if (this.zenMode) this.focusCanvas();
+  }
+
+  private closeFind(): void {
+    if (this.findBarEl) this.findBarEl.hidden = true;
+    this.findMatches = [];
+    this.findIndex = -1;
+    this.render();
+  }
+
+  private allNodes(): NewMindNode[] {
+    const store = this.store;
+    if (!store) return [];
+    const nodes: NewMindNode[] = [];
+    const visit = (node: NewMindNode): void => {
+      nodes.push(node);
+      node.children.forEach(visit);
+      if (node.callout) visit(node.callout);
+    };
+    visit(store.getState().document.root);
+    for (const floating of store.getState().document.sheets?.find(
+      (sheet) => sheet.id === store.getState().document.activeSheetId,
+    )?.floating ?? []) {
+      visit(floating);
+    }
+    return nodes;
+  }
+
+  private refreshFind(reset: boolean): void {
+    const query = this.findInputEl?.value.trim().toLowerCase() ?? "";
+    if (query === "") {
+      this.findMatches = [];
+      this.findIndex = -1;
+    } else {
+      this.findMatches = this.allNodes()
+        .filter(
+          (node) =>
+            node.text.toLowerCase().includes(query) || (node.note?.toLowerCase().includes(query) ?? false),
+        )
+        .map((node) => node.id);
+      if (reset) this.findIndex = this.findMatches.length > 0 ? 0 : -1;
+      else this.findIndex = Math.min(this.findIndex, this.findMatches.length - 1);
+    }
+    if (this.findCountEl) {
+      this.findCountEl.textContent = `${this.findIndex + 1}/${this.findMatches.length}`;
+    }
+    if (reset && this.findIndex >= 0) this.jumpFind(0);
+    else this.render();
+  }
+
+  private jumpFind(delta: number): void {
+    if (this.findMatches.length === 0) return;
+    this.findIndex = (this.findIndex + delta + this.findMatches.length) % this.findMatches.length;
+    const id = this.findMatches[this.findIndex]!;
+    this.runCommand({ type: "select", id });
+    this.ensureVisible(id);
+    if (this.findCountEl) this.findCountEl.textContent = `${this.findIndex + 1}/${this.findMatches.length}`;
+  }
+
+  private replaceAll(): void {
+    const query = this.findInputEl?.value ?? "";
+    const replacement = this.replaceInputEl?.value ?? "";
+    if (query === "") return;
+    const count = this.findMatches.length;
+    this.runCommand({ type: "replace-text", query, replacement });
+    this.refreshFind(true);
+    new Notice(`已替换 ${count} 个主题中的「${query}」。`);
+  }
+
+  private findDimmedIds(): string[] | undefined {
+    if (this.findFilterEl?.checked !== true || this.findMatches.length === 0) return undefined;
+    const store = this.store;
+    if (!store) return undefined;
+    const parentOf = new Map<string, string>();
+    const record = (node: NewMindNode): void => {
+      for (const child of node.children) {
+        parentOf.set(child.id, node.id);
+        record(child);
+      }
+    };
+    record(store.getState().document.root);
+    const visible = new Set(this.findMatches);
+    for (const id of this.findMatches) {
+      let current: string | undefined = parentOf.get(id);
+      while (current && !visible.has(current)) {
+        visible.add(current);
+        current = parentOf.get(current);
+      }
+    }
+    return this.allNodes()
+      .map((node) => node.id)
+      .filter((id) => !visible.has(id));
+  }
+
+  private toggleMarker(markerId: string): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    if (!target) return;
+    const markers = [...(target.markers ?? [])];
+    const index = markers.indexOf(markerId);
+    if (index >= 0) markers.splice(index, 1);
+    else markers.push(markerId);
+    this.patchSelected({ markers: markers.length > 0 ? markers : null });
+  }
+
+  private resolveResource(path: string): string {
+    const adapter = this.app.vault.adapter as { getResourcePath?: (path: string) => string };
+    return adapter.getResourcePath ? adapter.getResourcePath(path) : path;
+  }
+
+  editLink(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    new TextPromptModal(this.app, "超链接", "https://example.com 或笔记路径", target?.link ?? "", (value) => {
+      this.patchSelected({ link: value === "" ? null : value });
+    }).open();
+  }
+
+  addImage(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    new TextPromptModal(this.app, "本地图片", "库内相对路径，例如 assets/图.png", target?.image?.src ?? "", (value) => {
+      this.patchSelected({ image: value === "" ? null : { src: value } });
+    }).open();
+  }
+
+  addAttachment(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    new TextPromptModal(this.app, "附件", "库内相对路径，例如 files/资料.pdf", target?.attachment?.path ?? "", (value) => {
+      this.patchSelected({ attachment: value === "" ? null : { path: value } });
+    }).open();
+  }
+
+  addAudio(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    new TextPromptModal(this.app, "音频备注", "库内相对路径，例如 audio/说明.mp3", target?.audio?.path ?? "", (value) => {
+      this.patchSelected({ audio: value === "" ? null : { path: value } });
+    }).open();
+  }
+
+  editEquation(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    new TextPromptModal(this.app, "公式", "LaTeX，例如 E=mc^2", target?.equation ?? "", (value) => {
+      this.patchSelected({ equation: value === "" ? null : value });
+    }).open();
+  }
+
+  removeMedia(): void {
+    this.patchSelected({ link: null, image: null, attachment: null, audio: null, equation: null });
+  }
+
+  openLink(url: string): void {
+    window.open(url, "_blank");
+  }
+
+  openAttachment(path: string): void {
+    void this.app.workspace.openLinkText(path, this.file?.path ?? "", false);
+  }
+
+  playAudio(path: string): void {
+    const audio = new Audio(this.resolveResource(path));
+    void audio.play().catch(() => new Notice("无法播放这个音频文件。"));
+  }
+
+  private patchSelected(patch: TopicPatch): void {
+    const store = this.store;
+    if (!store) return;
+    store.execute({ type: "patch-topic", id: store.getState().selectedId, patch });
+    this.render();
+  }
+
+  private renderSheetTabs(): void {
+    const bar = this.sheetBarEl;
+    if (!bar) return;
+    const store = this.store;
+    bar.empty();
+    bar.hidden = store === null;
+    if (!store) return;
+    const documentState = store.getState().document;
+    const sheets = documentState.sheets ?? [
+      { id: "sheet_default", title: "Sheet 1", root: documentState.root },
+    ];
+    const activeId = documentState.activeSheetId ?? "sheet_default";
+    for (const sheet of sheets) {
+      const tab = bar.createEl("button", {
+        cls: "newmind-sheet-tab",
+        text: sheet.title,
+        attr: { type: "button", title: "单击切换，双击重命名" },
+      });
+      tab.toggleClass("is-active", sheet.id === activeId);
+      tab.addEventListener("click", () => {
+        if (!this.store) return;
+        this.store.execute({ type: "select-sheet", id: sheet.id });
+        this.selectedIds.clear();
+        this.hoveredId = null;
+        this.editingId = null;
+        this.relationshipSourceId = null;
+        this.selectedRelationshipId = null;
+        this.needsInitialFit = true;
+        this.render();
+      });
+      tab.addEventListener("dblclick", (event) => {
+        event.stopPropagation();
+        this.renameSheet(sheet.id, sheet.title);
+      });
+      tab.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        if (sheets.length <= 1) return;
+        const menu = new Menu();
+        menu.addItem((item) =>
+          item
+            .setTitle("重命名 Sheet")
+            .setIcon("pencil")
+            .onClick(() => this.renameSheet(sheet.id, sheet.title)),
+        );
+        menu.addItem((item) =>
+          item
+            .setTitle("删除 Sheet")
+            .setIcon("trash")
+            .onClick(() => {
+              this.store?.execute({ type: "remove-sheet", id: sheet.id });
+              this.needsInitialFit = true;
+              this.render();
+            }),
+        );
+        menu.showAtMouseEvent(event);
+      });
+    }
+    const add = bar.createEl("button", {
+      cls: "newmind-sheet-add",
+      text: "+",
+      attr: { type: "button", title: "新建 Sheet" },
+    });
+    add.addEventListener("click", () => this.addSheet());
+  }
+
+  private renameSheet(id: string, currentTitle: string): void {
+    new TextPromptModal(this.app, "重命名 Sheet", "Sheet 名称", currentTitle, (value) => {
+      if (value.length === 0) return;
+      this.store?.execute({ type: "rename-sheet", id, title: value });
+      this.render();
+    }).open();
+  }
+
+  /** 新建一张空白画布并切换到它；供命令与 Tab 按钮使用。 */
+  addSheet(): void {
+    if (!this.store) return;
+    this.store.execute({ type: "add-sheet" });
+    this.selectedIds.clear();
+    this.hoveredId = null;
+    this.editingId = null;
+    this.needsInitialFit = true;
+    this.render();
+  }
+
+  /** 删除当前活动 Sheet；最后一张不能删除。 */
+  removeActiveSheet(): void {
+    const store = this.store;
+    if (!store) return;
+    const documentState = store.getState().document;
+    if (!documentState.sheets || documentState.sheets.length <= 1) {
+      new Notice("至少要保留一个 Sheet。");
+      return;
+    }
+    store.execute({ type: "remove-sheet", id: documentState.activeSheetId ?? "" });
+    this.needsInitialFit = true;
+    this.render();
+  }
+
+  private syncInspector(): void {
+    const panel = this.inspectorEl;
+    if (!panel) return;
+    const store = this.store;
+    const target = store
+      ? findNode(store.getState().document.root, store.getState().selectedId)
+      : null;
+    if (!target || this.error) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    const markers = new Set(target.markers ?? []);
+    for (const [id, button] of this.markerButtons) {
+      button.toggleClass("is-active", markers.has(id));
+      button.setAttribute("aria-pressed", markers.has(id) ? "true" : "false");
+    }
+    if (this.labelsInputEl && document.activeElement !== this.labelsInputEl) {
+      this.labelsInputEl.value = (target.labels ?? []).join(", ");
+    }
+    if (this.todoInputEl) {
+      this.todoInputEl.checked = target.todo === true;
+      this.todoInputEl.indeterminate = target.todo === undefined;
+    }
+    if (this.numberingSelectEl) {
+      this.numberingSelectEl.value = target.numbering?.pattern ?? "none";
+    }
+    if (this.structureSelectEl && this.store) {
+      this.structureSelectEl.value = activeStructure(this.store.getState().document);
+    }
+    if (this.compactInputEl && this.store) {
+      this.compactInputEl.checked = activeCompact(this.store.getState().document);
+    }
+    if (this.store) {
+      const theme = resolveTheme(activeSheet(this.store.getState().document).theme);
+      if (this.skeletonSelectEl) {
+        this.skeletonSelectEl.value = theme.skeleton ?? "";
+      }
+      if (this.fontFamilySelectEl) {
+        this.fontFamilySelectEl.value =
+          theme.fontFamily === "serif" || theme.fontFamily === "monospace" ? theme.fontFamily : "";
+      }
+      if (this.fontSizeInputEl && document.activeElement !== this.fontSizeInputEl) {
+        this.fontSizeInputEl.value = String(Math.round(theme.fontSize));
+      }
+      if (this.lineWidthInputEl && document.activeElement !== this.lineWidthInputEl) {
+        this.lineWidthInputEl.value = String(theme.lineWidth);
+      }
+    }
+  }
+
+  private commitText(id: string, text: string): void {    const store = this.store;
     if (!store) return;
     const target = findNode(store.getState().document.root, id);
     if (!target || normalizeNewlines(target.text) === normalizeNewlines(text)) {
@@ -632,6 +1673,147 @@ export class NewMindView extends TextFileView {
     return findNode(document.root, id)?.note ?? "";
   }
 
+  startRelationship(): void {
+    const store = this.store;
+    if (!store) return;
+    this.relationshipSourceId = store.getState().selectedId;
+    new Notice("已选关系线起点：再点另一个主题完成，按 Esc 取消。");
+  }
+
+  selectRelationship(id: string): void {
+    this.selectedRelationshipId = id;
+    this.selectedIds.clear();
+    this.relationshipSourceId = null;
+    this.render();
+  }
+
+  addBoundary(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    this.runCommand({ type: "add-boundary", topicIds: [id] });
+  }
+
+  addSummary(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const node = findNode(store.getState().document.root, id);
+    if (!node || node.children.length === 0) {
+      new Notice("概要需要主题至少有一个子主题。");
+      return;
+    }
+    this.runCommand({ type: "add-summary", parentId: id });
+  }
+
+  addCallout(): void {
+    const store = this.store;
+    if (!store) return;
+    this.runCommand({ type: "add-callout", parentId: store.getState().selectedId });
+  }
+
+  addFloating(): void {
+    const canvas = this.canvasEl;
+    if (!canvas) return;
+    const x = (canvas.clientWidth / 2 - this.viewport.x) / this.viewport.scale;
+    const y = (canvas.clientHeight / 2 - this.viewport.y) / this.viewport.scale;
+    this.runCommand({ type: "add-floating", x, y });
+  }
+
+  removeRelationshipsForSelected(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const relationships = this.layout?.relationships.filter(
+      (item) => item.fromId === id || item.toId === id,
+    ) ?? [];
+    for (const relationship of relationships) {
+      this.runCommand({ type: "remove-relationship", id: relationship.id });
+    }
+  }
+
+  removeBoundariesForSelected(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const boundaries = this.layout?.boundaries.filter((item) => item.topicIds.includes(id)) ?? [];
+    for (const boundary of boundaries) {
+      this.runCommand({ type: "remove-boundary", id: boundary.id });
+    }
+  }
+
+  removeSummaryForSelected(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    const node = findNode(store.getState().document.root, id);
+    const summary = node?.summaries?.[0];
+    if (summary) this.runCommand({ type: "remove-summary", parentId: id, id: summary.id });
+  }
+
+  removeCalloutForSelected(): void {
+    const store = this.store;
+    if (!store) return;
+    this.runCommand({ type: "remove-callout", parentId: store.getState().selectedId });
+  }
+
+  removeFloatingForSelected(): void {
+    const store = this.store;
+    if (!store) return;
+    const id = store.getState().selectedId;
+    this.runCommand({ type: "remove-floating", id });
+  }
+
+  private onContextMenu(event: MouseEvent): void {
+    event.preventDefault();
+    if (this.editingId) this.commitEdit();
+    const canvas = this.canvasEl;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const id = this.nodeIdAt(event.clientX - rect.left, event.clientY - rect.top);
+    if (id) this.runCommand({ type: "select", id });
+    const menu = new Menu();
+    menu.addItem((item) =>
+      item.setTitle("添加关系线").setIcon("git-branch").onClick(() => this.startRelationship()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("添加外框").setIcon("square-dashed").onClick(() => this.addBoundary()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("添加概要").setIcon("brackets").onClick(() => this.addSummary()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("添加标注").setIcon("message-square").onClick(() => this.addCallout()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("添加浮动主题").setIcon("sticky-note").onClick(() => this.addFloating()),
+    );
+    menu.addSeparator();
+    menu.addItem((item) => item.setTitle("超链接…").setIcon("link").onClick(() => this.editLink()));
+    menu.addItem((item) => item.setTitle("本地图片…").setIcon("image").onClick(() => this.addImage()));
+    menu.addItem((item) => item.setTitle("附件…").setIcon("paperclip").onClick(() => this.addAttachment()));
+    menu.addItem((item) => item.setTitle("音频…").setIcon("volume-2").onClick(() => this.addAudio()));
+    menu.addItem((item) => item.setTitle("公式…").setIcon("sigma").onClick(() => this.editEquation()));
+    menu.addItem((item) => item.setTitle("清除媒体与链接").setIcon("eraser").onClick(() => this.removeMedia()));
+    menu.addSeparator();
+    menu.addItem((item) =>
+      item.setTitle("删除选中主题的关系线").setIcon("unlink").onClick(() => this.removeRelationshipsForSelected()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("删除选中主题的外框").setIcon("square-dashed").onClick(() => this.removeBoundariesForSelected()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("删除选中主题的概要").setIcon("brackets").onClick(() => this.removeSummaryForSelected()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("删除选中主题的标注").setIcon("message-square").onClick(() => this.removeCalloutForSelected()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("删除选中浮动主题").setIcon("trash").onClick(() => this.removeFloatingForSelected()),
+    );
+    menu.showAtMouseEvent(event);
+  }
+
   private undo(): void {
     if (this.editingId) this.cancelEdit();
     if (this.store?.undo()) {
@@ -694,8 +1876,12 @@ export class NewMindView extends TextFileView {
     const canvas = this.canvasEl;
     const layout = this.layout;
     if (!canvas || !layout) return;
-    const width = canvas.clientWidth;
-    const height = canvas.clientHeight;
+    const inspectorVisible = this.inspectorEl !== null && !this.inspectorEl.hidden;
+    const narrow = canvas.clientWidth <= 760;
+    const reservedRight = inspectorVisible && !narrow ? 232 : 0;
+    const reservedBottom = inspectorVisible && narrow ? canvas.clientHeight * 0.36 : 0;
+    const width = canvas.clientWidth - reservedRight;
+    const height = canvas.clientHeight - reservedBottom;
     if (width === 0 || height === 0) return;
     const scale = clamp(
       Math.min(
@@ -765,11 +1951,58 @@ export class NewMindView extends TextFileView {
     return null;
   }
 
+  private pointAt(clientX: number, clientY: number): { x: number; y: number } | null {
+    const canvas = this.canvasEl;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left - this.viewport.x) / this.viewport.scale,
+      y: (clientY - rect.top - this.viewport.y) / this.viewport.scale,
+    };
+  }
+
+  private marqueeRect(): { x: number; y: number; width: number; height: number } | null {
+    if (!this.marqueeState) return null;
+    const start = this.pointAt(this.marqueeState.startX, this.marqueeState.startY);
+    const end = this.pointAt(this.marqueeState.currentX, this.marqueeState.currentY);
+    if (!start || !end) return null;
+    return {
+      x: Math.min(start.x, end.x),
+      y: Math.min(start.y, end.y),
+      width: Math.abs(end.x - start.x),
+      height: Math.abs(end.y - start.y),
+    };
+  }
+
   private onPointerDown(event: PointerEvent): void {
     if (event.button !== 0) return;
     const target = event.target as Element | null;
     this.focusCanvas();
     if (this.editingId) this.commitEdit();
+
+    const linkTarget = target?.closest("[data-link-url]");
+    if (linkTarget instanceof Element) {
+      event.preventDefault();
+      const url = linkTarget.getAttribute("data-link-url");
+      if (url) this.openLink(url);
+      return;
+    }
+    const attachmentTarget = target?.closest("[data-attachment-id]");
+    if (attachmentTarget instanceof Element) {
+      event.preventDefault();
+      const id = attachmentTarget.getAttribute("data-attachment-id");
+      const node = this.store && id ? findNode(this.store.getState().document.root, id) : null;
+      if (node?.attachment) this.openAttachment(node.attachment.path);
+      return;
+    }
+    const audioTarget = target?.closest("[data-audio-id]");
+    if (audioTarget instanceof Element) {
+      event.preventDefault();
+      const id = audioTarget.getAttribute("data-audio-id");
+      const node = this.store && id ? findNode(this.store.getState().document.root, id) : null;
+      if (node?.audio) this.playAudio(node.audio.path);
+      return;
+    }
 
     const noteTarget = target?.closest("[data-note-id]");
     if (noteTarget instanceof Element) {
@@ -790,15 +2023,100 @@ export class NewMindView extends TextFileView {
       }
     }
 
+    const handleTarget = target?.closest("[data-relationship-handle]");
+    if (handleTarget instanceof Element) {
+      const relationshipId = handleTarget.getAttribute("data-relationship-id");
+      const index = Number(handleTarget.getAttribute("data-relationship-handle"));
+      const canvas = this.canvasEl;
+      if (relationshipId && Number.isInteger(index) && canvas) {
+        event.preventDefault();
+        this.selectRelationship(relationshipId);
+        this.relationshipHandleDrag = { pointerId: event.pointerId, relationshipId, index };
+        canvas.setPointerCapture(event.pointerId);
+      }
+      return;
+    }
+
+    const relationshipTarget = target?.closest("[data-relationship-id]");
+    if (relationshipTarget instanceof Element) {
+      const relationshipId = relationshipTarget.getAttribute("data-relationship-id");
+      if (relationshipId) {
+        event.preventDefault();
+        this.selectRelationship(relationshipId);
+      }
+      return;
+    }
+
     const nodeTarget = target?.closest("[data-node-id]");
     if (nodeTarget instanceof Element) {
       const id = nodeTarget.getAttribute("data-node-id");
-      if (id) this.runCommand({ type: "select", id });
+      if (id) {
+        this.selectedRelationshipId = null;
+        const source = this.relationshipSourceId;
+        if (source !== null) {
+          this.relationshipSourceId = null;
+          this.selectedIds.clear();
+          this.runCommand({ type: "select", id });
+          if (id !== source) this.runCommand({ type: "add-relationship", fromId: source, toId: id });
+          return;
+        }
+        if (event.shiftKey) {
+          if (this.selectedIds.has(id)) this.selectedIds.delete(id);
+          else this.selectedIds.add(id);
+          this.runCommand({ type: "select", id });
+          return;
+        }
+        this.selectedIds.clear();
+        this.runCommand({ type: "select", id });
+        const canvas = this.canvasEl;
+        if (this.store && id === this.store.getState().document.root.id) {
+          // 中心主题不能改父子；按住它拖动时改为平移画布。
+          if (canvas) {
+            this.panState = {
+              pointerId: event.pointerId,
+              startX: event.clientX,
+              startY: event.clientY,
+              originX: this.viewport.x,
+              originY: this.viewport.y,
+            };
+            canvas.setPointerCapture(event.pointerId);
+            canvas.addClass("is-panning");
+            canvas.style.cursor = "grabbing";
+          }
+          return;
+        }
+        const nodeRect = nodeTarget.getBoundingClientRect();
+        this.dragGrabX = Math.max(0, Math.min(1, (event.clientX - nodeRect.left) / Math.max(1, nodeRect.width)));
+        this.dragGrabY = Math.max(0, Math.min(1, (event.clientY - nodeRect.top) / Math.max(1, nodeRect.height)));
+        this.dragState = {
+          pointerId: event.pointerId,
+          id,
+          startX: event.clientX,
+          startY: event.clientY,
+          moved: false,
+        };
+        if (canvas) canvas.setPointerCapture(event.pointerId);
+      }
       return;
     }
 
     const canvas = this.canvasEl;
     if (!canvas) return;
+    if (this.selectedRelationshipId) {
+      this.selectedRelationshipId = null;
+      this.render();
+    }
+    if (event.shiftKey) {
+      this.marqueeState = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+        currentX: event.clientX,
+        currentY: event.clientY,
+      };
+      canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     this.panState = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -810,7 +2128,297 @@ export class NewMindView extends TextFileView {
     canvas.addClass("is-panning");
   }
 
+  private updateDropHint(clientX: number, clientY: number): void {
+    const drag = this.dragState;
+    const layout = this.layout;
+    if (!drag || !layout) return;
+    const hint = this.dropHintAt(clientX, clientY, drag.id);
+    if (!hint) {
+      if (this.dropHint) {
+        this.dropHint = null;
+        this.render();
+      }
+      return;
+    }
+    if (
+      this.dropHint?.nodeId === hint.nodeId &&
+      this.dropHint.mode === hint.mode &&
+      this.dropHint.index === hint.index &&
+      this.dropHint.pointer &&
+      hint.pointer &&
+      Math.hypot(this.dropHint.pointer.x - hint.pointer.x, this.dropHint.pointer.y - hint.pointer.y) < 2
+    ) {
+      return;
+    }
+    this.dropHint = hint;
+    this.render();
+  }
+
+  private dropHintAt(
+    clientX: number,
+    clientY: number,
+    dragId: string,
+  ): { nodeId: string; mode: "child" | "before" | "after"; index?: number; pointer?: { x: number; y: number } } | null {
+    const layout = this.layout;
+    const store = this.store;
+    const point = this.pointAt(clientX, clientY);
+    if (!layout || !store || !point) return null;
+    const document = store.getState().document;
+    const dragged = findNode(document.root, dragId);
+    const excluded = new Set<string>();
+    if (dragged) {
+      const visit = (node: NewMindNode): void => {
+        excluded.add(node.id);
+        for (const child of node.children) visit(child);
+      };
+      visit(dragged);
+    }
+    const structure = activeStructure(document);
+    let best: {
+      nodeId: string;
+      mode: "child" | "before" | "after";
+      index?: number;
+      score: number;
+    } | null = null;
+
+    for (const node of layout.nodes) {
+      if (excluded.has(node.id)) continue;
+      const allChildren = node.childIds
+        .map((id) => layout.nodeById.get(id))
+        .filter((child): child is NonNullable<typeof child> => child !== undefined);
+      const children = allChildren.filter((child) => !excluded.has(child.id));
+      const hasChildren = children.length > 0;
+      const exact =
+        point.x >= node.x && point.x <= node.x + node.width &&
+        point.y >= node.y && point.y <= node.y + node.height;
+
+      let corridor = false;
+      if (structure === "logic-right" || structure === "mindmap") {
+        const right = hasChildren
+          ? Math.max(...children.map((child) => child.x + child.width))
+          : node.x + node.width + 120;
+        const top = Math.min(node.y, ...children.map((child) => child.y)) - 40;
+        const bottom = Math.max(node.y + node.height, ...children.map((child) => child.y + child.height)) + 40;
+        corridor =
+          point.x >= node.x + node.width - 12 &&
+          point.x <= right + 8 &&
+          point.y >= top &&
+          point.y <= bottom;
+      }
+      if (structure === "logic-left" || structure === "mindmap") {
+        const left = hasChildren
+          ? Math.min(...children.map((child) => child.x))
+          : node.x - 120;
+        const top = Math.min(node.y, ...children.map((child) => child.y)) - 40;
+        const bottom = Math.max(node.y + node.height, ...children.map((child) => child.y + child.height)) + 40;
+        corridor =
+          corridor ||
+          (point.x >= left - 8 &&
+            point.x <= node.x + 12 &&
+            point.y >= top &&
+            point.y <= bottom);
+      }
+      if (structure === "org-down") {
+        const bottom = hasChildren
+          ? Math.max(...children.map((child) => child.y + child.height))
+          : node.y + node.height + 120;
+        corridor =
+          point.x >= node.x - 24 &&
+          point.x <= node.x + node.width + 24 &&
+          point.y >= node.y + node.height - 12 &&
+          point.y <= bottom + 8;
+      }
+
+      const parent = findParent(document.root, node.id);
+      const nearSibling =
+        !exact &&
+        point.x >= node.x - 8 &&
+        point.x <= node.x + node.width + 8 &&
+        point.y >= node.y - 36 &&
+        point.y <= node.y + node.height + 36;
+      if (!exact && !corridor && !nearSibling) continue;
+
+      let mode: "child" | "before" | "after" = "child";
+      if (!corridor && exact && parent) {
+        // 以主题垂直中线为界：拖拽框越过一半就落到该主题的父级（同级之前），
+        // 没越过则成为该主题的子级。与 XMind 的父子判定一致。
+        mode = point.y < node.centerY ? "before" : "child";
+      }
+      if (!corridor && !exact && nearSibling) {
+        mode = point.y < node.centerY ? "before" : "after";
+      }
+      let index: number | undefined;
+      if (mode === "child") {
+        const axis = structure === "org-down" ? point.x : point.y;
+        index = allChildren.findIndex((child) =>
+          axis < (structure === "org-down" ? child.centerX : child.centerY),
+        );
+        if (index < 0) index = allChildren.length;
+      }
+      const distance = Math.hypot(point.x - node.centerX, point.y - node.centerY);
+      const score = (exact ? 0 : corridor ? 1 : 2) * 10000 + distance;
+      if (!best || score < best.score) best = { nodeId: node.id, mode, ...(index === undefined ? {} : { index }), score };
+    }
+    if (!best) return null;
+    if (best.mode !== "child" && best.nodeId === document.root.id) best.mode = "child";
+    return {
+      nodeId: best.nodeId,
+      mode: best.mode,
+      ...(best.index === undefined ? {} : { index: best.index }),
+      pointer: { x: point.x, y: point.y },
+    };
+  }
+
+  private showDragGhost(id: string, clientX: number, clientY: number): void {
+    const canvas = this.canvasEl;
+    const node = this.layout?.nodeById.get(id);
+    if (!canvas || !node) return;
+    if (this.dragGhostSettleTimer !== null) {
+      window.clearTimeout(this.dragGhostSettleTimer);
+      this.dragGhostSettleTimer = null;
+    }
+    const created = !this.dragGhostEl;
+    if (!this.dragGhostEl) {
+      this.dragGhostEl = canvas.createDiv({ cls: "newmind-drag-ghost" });
+      this.dragGhostEl.setAttribute("aria-hidden", "true");
+    }
+    const ghost = this.dragGhostEl;
+    const scale = this.viewport.scale;
+    ghost.setText(node.text || " ");
+    ghost.style.width = `${Math.max(72, node.width * scale)}px`;
+    ghost.style.height = `${Math.max(28, node.height * scale)}px`;
+    ghost.style.fontSize = `${Math.max(12, Math.min(24, node.fontSize * scale))}px`;
+    ghost.style.fontFamily = node.fontFamily;
+    ghost.style.fontWeight = String(node.fontWeight);
+    ghost.style.background = node.fill;
+    ghost.style.color = node.textColor;
+    ghost.style.borderRadius = node.depth === 0 ? "24px" : node.depth === 1 ? "18px" : "12px";
+    if (created) {
+      const rect = canvas.getBoundingClientRect();
+      this.dragGhostX = clientX - rect.left + (0.5 - this.dragGrabX) * ghost.offsetWidth;
+      this.dragGhostY = clientY - rect.top + (0.5 - this.dragGrabY) * ghost.offsetHeight;
+      this.dragGhostTargetX = this.dragGhostX;
+      this.dragGhostTargetY = this.dragGhostY;
+      ghost.style.left = `${this.dragGhostX}px`;
+      ghost.style.top = `${this.dragGhostY}px`;
+      ghost.style.opacity = "0";
+      // 强制一次布局，让 opacity/scale 过渡从初始状态开始；rAF 在后台窗口里可能被挂起。
+      ghost.getBoundingClientRect();
+      ghost.addClass("is-visible");
+      ghost.style.opacity = "";
+    }
+    this.moveDragGhost(clientX, clientY);
+  }
+
+  private moveDragGhost(clientX: number, clientY: number): void {
+    const canvas = this.canvasEl;
+    const ghost = this.dragGhostEl;
+    if (!canvas || !ghost) return;
+    const rect = canvas.getBoundingClientRect();
+    this.dragGhostTargetX = clientX - rect.left + (0.5 - this.dragGrabX) * ghost.offsetWidth;
+    this.dragGhostTargetY = clientY - rect.top + (0.5 - this.dragGrabY) * ghost.offsetHeight;
+    if (this.dragGhostFrame === 0) {
+      this.dragGhostFrame = window.requestAnimationFrame(() => this.tickDragGhost());
+    }
+  }
+
+  private tickDragGhost(): void {
+    const ghost = this.dragGhostEl;
+    if (!ghost) {
+      this.dragGhostFrame = 0;
+      return;
+    }
+    const dx = this.dragGhostTargetX - this.dragGhostX;
+    const dy = this.dragGhostTargetY - this.dragGhostY;
+    if (Math.hypot(dx, dy) < 0.35) {
+      this.dragGhostX = this.dragGhostTargetX;
+      this.dragGhostY = this.dragGhostTargetY;
+      ghost.style.left = `${this.dragGhostX}px`;
+      ghost.style.top = `${this.dragGhostY}px`;
+      this.dragGhostFrame = 0;
+      return;
+    }
+    this.dragGhostX += dx * 0.38;
+    this.dragGhostY += dy * 0.38;
+    ghost.style.left = `${this.dragGhostX}px`;
+    ghost.style.top = `${this.dragGhostY}px`;
+    this.dragGhostFrame = window.requestAnimationFrame(() => this.tickDragGhost());
+  }
+
+  /** 松开鼠标时让幽灵卡片滑向落点并缩没，模拟 XMind 的落位动画。 */
+  private settleDragGhost(): void {
+    const ghost = this.dragGhostEl;
+    if (!ghost) return;
+    this.dragGhostEl = null;
+    if (this.dragGhostFrame !== 0) {
+      window.cancelAnimationFrame(this.dragGhostFrame);
+      this.dragGhostFrame = 0;
+    }
+    const target = this.dropHint ? this.layout?.nodeById.get(this.dropHint.nodeId) : null;
+    if (target) {
+      ghost.style.left = `${this.viewport.x + target.centerX * this.viewport.scale}px`;
+      ghost.style.top = `${this.viewport.y + target.centerY * this.viewport.scale}px`;
+    }
+    ghost.style.transition =
+      "left 170ms cubic-bezier(0.2, 0.8, 0.2, 1), top 170ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 150ms ease, transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+    ghost.style.opacity = "0";
+    ghost.style.transform = "translate(-50%, -50%) scale(0.86)";
+    this.dragGhostSettleTimer = window.setTimeout(() => {
+      ghost.remove();
+      this.dragGhostSettleTimer = null;
+    }, 190);
+  }
+
+  private hideDragGhost(): void {
+    if (this.dragGhostFrame !== 0) {
+      window.cancelAnimationFrame(this.dragGhostFrame);
+      this.dragGhostFrame = 0;
+    }
+    if (this.dragGhostSettleTimer !== null) {
+      window.clearTimeout(this.dragGhostSettleTimer);
+      this.dragGhostSettleTimer = null;
+    }
+    this.dragGhostEl?.remove();
+    this.dragGhostEl = null;
+  }
+
   private onPointerMove(event: PointerEvent): void {
+    const handleDrag = this.relationshipHandleDrag;
+    if (handleDrag && event.pointerId === handleDrag.pointerId) {
+      const store = this.store;
+      const layout = this.layout;
+      const point = this.pointAt(event.clientX, event.clientY);
+      if (!store || !layout || !point) return;
+      const sheet = activeSheet(store.getState().document);
+      const relationship = (sheet.relationships ?? []).find((item) => item.id === handleDrag.relationshipId);
+      if (!relationship) return;
+      const from = layout.nodeById.get(relationship.fromId);
+      const to = layout.nodeById.get(relationship.toId);
+      if (!from || !to) return;
+      const curve = relationshipCurve(from, to, relationship);
+      const points = curve.controlPoints.map((handle) => ({ x: handle.x, y: handle.y }));
+      if (!points[handleDrag.index]) return;
+      points[handleDrag.index] = point;
+      this.runCommand({ type: "set-relationship-controls", id: relationship.id, controlPoints: points });
+      return;
+    }
+    if (this.dragState && event.pointerId === this.dragState.pointerId) {
+      const dx = event.clientX - this.dragState.startX;
+      const dy = event.clientY - this.dragState.startY;
+      if (!this.dragState.moved && Math.hypot(dx, dy) < 4) return;
+      const firstMove = !this.dragState.moved;
+      this.dragState.moved = true;
+      this.showDragGhost(this.dragState.id, event.clientX, event.clientY);
+      if (firstMove) this.render();
+      this.updateDropHint(event.clientX, event.clientY);
+      return;
+    }
+    if (this.marqueeState && event.pointerId === this.marqueeState.pointerId) {
+      this.marqueeState.currentX = event.clientX;
+      this.marqueeState.currentY = event.clientY;
+      this.render();
+      return;
+    }
     if (this.panState) {
       if (event.pointerId !== this.panState.pointerId) return;
       this.viewport = {
@@ -835,7 +2443,101 @@ export class NewMindView extends TextFileView {
   }
 
   private onPointerUp(event: PointerEvent): void {
+    const handleDrag = this.relationshipHandleDrag;
+    if (handleDrag && event.pointerId === handleDrag.pointerId) {
+      const canvas = this.canvasEl;
+      if (canvas?.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      this.relationshipHandleDrag = null;
+      return;
+    }
+    if (this.marqueeState && event.pointerId === this.marqueeState.pointerId) {
+      const rect = this.marqueeRect();
+      const canvas = this.canvasEl;
+      if (canvas?.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      this.marqueeState = null;
+      this.selectedIds.clear();
+      if (rect && this.layout && (rect.width > 4 || rect.height > 4)) {
+        for (const node of this.layout.nodes) {
+          if (
+            node.x + node.width >= rect.x &&
+            node.x <= rect.x + rect.width &&
+            node.y + node.height >= rect.y &&
+            node.y <= rect.y + rect.height
+          ) {
+            this.selectedIds.add(node.id);
+          }
+        }
+        const first = this.selectedIds.values().next().value;
+        if (first) this.runCommand({ type: "select", id: first });
+      }
+      this.render();
+      return;
+    }
+    const drag = this.dragState;
+    if (drag && event.pointerId === drag.pointerId) {
+      const canvas = this.canvasEl;
+      if (canvas?.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      this.dragState = null;
+      this.settleDragGhost();
+      const hint = this.dropHint;
+      this.dropHint = null;
+      let before: Map<string, DOMRect> | null = null;
+      if (drag.moved && hint) {
+        before = this.captureNodeRects();
+        if (hint.mode === "child") {
+          const parent = this.store ? findNode(this.store.getState().document.root, hint.nodeId) : null;
+          this.runCommand({
+            type: "move-node",
+            id: drag.id,
+            parentId: hint.nodeId,
+            index: hint.index ?? (parent?.children.length ?? 0),
+          });
+        } else {
+          const parent = this.store ? findParent(this.store.getState().document.root, hint.nodeId) : null;
+          if (parent) {
+            this.runCommand({
+              type: "move-node",
+              id: drag.id,
+              parentId: parent.parent.id,
+              index: hint.mode === "before" ? parent.index : parent.index + 1,
+            });
+          }
+        }
+      }
+      this.render();
+      if (before) this.animateMovedNodes(before);
+      return;
+    }
     if (this.panState && event.pointerId === this.panState.pointerId) this.endPan();
+  }
+
+  private captureNodeRects(): Map<string, DOMRect> {
+    const rects = new Map<string, DOMRect>();
+    for (const element of this.containerEl.querySelectorAll("[data-node-id]")) {
+      const id = element.getAttribute("data-node-id");
+      if (id) rects.set(id, element.getBoundingClientRect());
+    }
+    return rects;
+  }
+
+  /** FLIP：落点确定后让所有主题从旧位置滑到新位置，接近 XMind 的自动布局动画。 */
+  private animateMovedNodes(before: Map<string, DOMRect>): void {
+    for (const [id, oldRect] of before) {
+      const element = this.containerEl.querySelector(`[data-node-id="${id}"]`);
+      if (!(element instanceof Element)) continue;
+      if (typeof element.animate !== "function") continue;
+      const next = element.getBoundingClientRect();
+      const dx = oldRect.left - next.left;
+      const dy = oldRect.top - next.top;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) continue;
+      element.animate(
+        [
+          { transform: `translate(${dx}px, ${dy}px)` },
+          { transform: "translate(0px, 0px)" },
+        ],
+        { duration: 190, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" },
+      );
+    }
   }
 
   private endPan(): void {
@@ -845,6 +2547,7 @@ export class NewMindView extends TextFileView {
       canvas.releasePointerCapture(this.panState.pointerId);
     }
     canvas?.removeClass("is-panning");
+    if (canvas) canvas.style.cursor = "";
     this.panState = null;
   }
 
@@ -879,6 +2582,23 @@ export class NewMindView extends TextFileView {
 
   private onEditorKeydown(event: KeyboardEvent): void {
     if (event.isComposing || this.composing) return;
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey) {
+      const mark: RichTextMark | null =
+        event.key.toLowerCase() === "b"
+          ? { bold: true }
+          : event.key.toLowerCase() === "i"
+            ? { italic: true }
+            : event.key.toLowerCase() === "u"
+              ? { underline: true }
+              : null;
+      if (mark) {
+        event.preventDefault();
+        event.stopPropagation();
+        this.applyRichMark(mark);
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
         event.stopPropagation();
@@ -899,6 +2619,45 @@ export class NewMindView extends TextFileView {
     }
   }
 
+  private selectedNodeIds(): string[] {
+    const store = this.store;
+    if (!store) return [];
+    const root = store.getState().document.root;
+    const ids = this.selectedIds.size > 0 ? [...this.selectedIds] : [store.getState().selectedId];
+    return ids.filter((id) => findNode(root, id) !== null);
+  }
+
+  private copySelection(cut: boolean): void {
+    const store = this.store;
+    if (!store) return;
+    const root = store.getState().document.root;
+    const nodes = this.selectedNodeIds()
+      .map((id) => findNode(root, id))
+      .filter((node): node is NewMindNode => node !== null)
+      .map((node) => JSON.parse(JSON.stringify(node)) as NewMindNode);
+    if (nodes.length === 0) return;
+    this.clipboard = nodes;
+    if (cut) {
+      this.runCommand({ type: "delete-many", ids: this.selectedNodeIds() });
+      new Notice(`已剪切 ${nodes.length} 个主题。`);
+    } else {
+      new Notice(`已复制 ${nodes.length} 个主题。`);
+    }
+  }
+
+  private pasteSelection(): void {
+    const store = this.store;
+    if (!store || this.clipboard.length === 0) return;
+    const parentId = store.getState().selectedId;
+    const parent = findNode(store.getState().document.root, parentId);
+    this.runCommand({
+      type: "paste-subtrees",
+      parentId,
+      nodes: this.clipboard,
+    });
+    new Notice(`已粘贴 ${this.clipboard.length} 个主题${parent ? `到「${parent.text}」` : ""}。`);
+  }
+
   private onWindowKeydown(event: KeyboardEvent): void {
     if (this.editingId) return;
     if (!this.isActiveView()) return;
@@ -906,11 +2665,41 @@ export class NewMindView extends TextFileView {
     const store = this.store;
     if (!store) return;
 
+    if (event.key === "Escape" && this.relationshipSourceId !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.relationshipSourceId = null;
+      new Notice("已取消关系线。");
+      return;
+    }
+
+    if (event.key === "Escape" && this.selectedRelationshipId !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.selectedRelationshipId = null;
+      this.render();
+      return;
+    }
+
     const mod = event.metaKey || event.ctrlKey;
     const key = event.key;
 
     // 中文 / 日文输入法组字期间的按键交给输入法，否则回车会被当成「新建同级节点」。
     if (event.isComposing) return;
+
+    if (this.findBarEl && this.findBarEl.hidden === false && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeFind();
+      return;
+    }
+
+    if (this.zenMode && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.toggleZen();
+      return;
+    }
 
     const action = matchShortcut(event, this.platform);
     if (action !== null) {
@@ -918,6 +2707,34 @@ export class NewMindView extends TextFileView {
       event.stopPropagation();
       this.runShortcut(action);
       return;
+    }
+
+    if (mod && !event.altKey) {
+      const lower = key.toLowerCase();
+      if (lower === "f") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openFind();
+        return;
+      }
+      if (lower === "c") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.copySelection(false);
+        return;
+      }
+      if (lower === "x") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.copySelection(true);
+        return;
+      }
+      if (lower === "v") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.pasteSelection();
+        return;
+      }
     }
 
     // 没被快捷键表认下的组合键原样放行：Obsidian 的全局命令、系统的 Win+… 都还要用。
@@ -937,7 +2754,12 @@ export class NewMindView extends TextFileView {
       case "Delete":
         event.preventDefault();
         event.stopPropagation();
-        this.runCommand({ type: "delete" });
+        if (this.selectedRelationshipId) {
+          const id = this.selectedRelationshipId;
+          this.selectedRelationshipId = null;
+          this.runCommand({ type: "remove-relationship", id });
+        } else if (this.selectedIds.size > 0) this.runCommand({ type: "delete-many", ids: [...this.selectedIds] });
+        else this.runCommand({ type: "delete" });
         return;
       case "Backspace":
         // 与 XMind 一致：只删当前节点，子节点提升到父级；删整棵子树用 Delete。
@@ -1008,6 +2830,18 @@ export class NewMindView extends TextFileView {
         return;
       case "reorder-down":
         this.runCommand({ type: "reorder", direction: 1 });
+        return;
+      case "add-relationship":
+        this.startRelationship();
+        return;
+      case "add-boundary":
+        this.addBoundary();
+        return;
+      case "add-image":
+        this.addImage();
+        return;
+      case "edit-link":
+        this.editLink();
         return;
     }
   }

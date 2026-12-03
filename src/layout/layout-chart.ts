@@ -1,4 +1,20 @@
-import type { NewMindDocument, NewMindNode } from "../model/document";
+import type {
+  Boundary,
+  NewMindDocument,
+  NewMindNode,
+  Numbering,
+  Relationship,
+  TextSpan,
+  TopicImage,
+  TopicSummary,
+} from "../model/document";
+import {
+  DEFAULT_ROOT_FONT_SIZE,
+  paletteForTheme,
+  resolveTheme,
+  type PaletteEntry,
+} from "../model/themes";
+import { activeCompact, activeSheet, activeStructure } from "../model/document";
 
 export const FONT_FAMILY = 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
 export const CANVAS_COLOR = "#0D0D0D";
@@ -22,6 +38,11 @@ export type MeasureText = (text: string, style: TextStyle) => number;
 export type LayoutNode = TextStyle & {
   id: string;
   text: string;
+  spans?: TextSpan[];
+  markers: string[];
+  labels: string[];
+  todo?: boolean;
+  numberingPrefix?: string;
   depth: number;
   branchIndex: number | null;
   x: number;
@@ -30,12 +51,23 @@ export type LayoutNode = TextStyle & {
   height: number;
   centerX: number;
   centerY: number;
+  /** 文本块中心；有图片/公式时高于 centerY。 */
+  contentCenterY: number;
+  image?: { src: string; x: number; y: number; width: number; height: number };
+  equation?: string;
+  equationY?: number;
+  link?: string;
+  hasAttachment: boolean;
+  hasAudio: boolean;
   lineHeight: number;
   fill: string;
   textColor: string;
   collapsed: boolean;
   hasChildren: boolean;
   hasNote: boolean;
+  childIds: string[];
+  summaries?: TopicSummary[];
+  callout?: { id: string; text: string };
 };
 
 export type LayoutEdge = {
@@ -51,6 +83,10 @@ export type ChartLayout = {
   nodes: LayoutNode[];
   edges: LayoutEdge[];
   nodeById: ReadonlyMap<string, LayoutNode>;
+  relationships: Relationship[];
+  boundaries: Boundary[];
+  background: string;
+  lineWidth: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
 };
 
@@ -98,26 +134,159 @@ const OTHER_GAP = 52;
 const ROOT_SIBLING_GAP = 70;
 const OTHER_SIBLING_GAP = 24;
 const ROOT_STEM = 25;
+const DOWN_GAP = 84;
 
-function metricsFor(depth: number): TopicMetrics {
-  if (depth === 0) return ROOT_METRICS;
-  if (depth === 1) return BRANCH_METRICS;
-  return CHILD_METRICS;
+function metricsFor(depth: number, fontScale = 1): TopicMetrics {
+  const base = depth === 0 ? ROOT_METRICS : depth === 1 ? BRANCH_METRICS : CHILD_METRICS;
+  if (fontScale === 1) return base;
+  return {
+    ...base,
+    fontSize: base.fontSize * fontScale,
+    lineHeight: base.lineHeight * fontScale,
+  };
 }
 
-function measureNode(node: NewMindNode, depth: number, measureText: MeasureText) {
-  const metrics = metricsFor(depth);
+const IMAGE_GAP = 10;
+const EQUATION_HEIGHT = 26;
+
+function imageSize(image: TopicImage | undefined): { width: number; height: number } | null {
+  if (!image) return null;
+  return {
+    width: Math.max(120, Math.min(320, image.width ?? 220)),
+    height: Math.max(60, Math.min(240, image.height ?? 140)),
+  };
+}
+
+function measureNode(node: NewMindNode, depth: number, measureText: MeasureText, fontScale = 1) {
+  const metrics = metricsFor(depth, fontScale);
   const lines = node.text.split("\n");
   const textWidth = lines.reduce((width, line) => Math.max(width, measureText(line, metrics)), 0);
+  const image = imageSize(node.image);
+  const extra =
+    (image === null ? 0 : image.height + IMAGE_GAP) + (node.equation === undefined ? 0 : EQUATION_HEIGHT);
   return {
     metrics,
-    width: Math.max(metrics.minWidth, textWidth + metrics.paddingX * 2),
-    height: Math.max(metrics.minHeight, lines.length * metrics.lineHeight + metrics.paddingY * 2),
+    width: Math.max(metrics.minWidth, textWidth + metrics.paddingX * 2, image ? image.width + metrics.paddingX * 2 : 0),
+    height: Math.max(metrics.minHeight, lines.length * metrics.lineHeight + metrics.paddingY * 2) + extra,
+    image,
+    extra,
+  };
+}
+
+function roman(value: number): string {
+  const table: [number, string][] = [
+    [1000, "M"],
+    [900, "CM"],
+    [500, "D"],
+    [400, "CD"],
+    [100, "C"],
+    [90, "XC"],
+    [50, "L"],
+    [40, "XL"],
+    [10, "X"],
+    [9, "IX"],
+    [5, "V"],
+    [4, "IV"],
+    [1, "I"],
+  ];
+  let rest = value;
+  let result = "";
+  for (const [amount, glyph] of table) {
+    while (rest >= amount) {
+      result += glyph;
+      rest -= amount;
+    }
+  }
+  return result;
+}
+
+function numberingLabel(numbering: Numbering | undefined, index: number): string | undefined {
+  if (!numbering || numbering.pattern === "none") return undefined;
+  const start = numbering.startAt ?? 1;
+  const value = start + index;
+  if (numbering.pattern === "alpha") {
+    return `${String.fromCharCode(65 + (value - 1) % 26)}. `;
+  }
+  if (numbering.pattern === "roman") return `${roman(value)}. `;
+  return `${value}. `;
+}
+
+function buildLayoutNode(
+  node: NewMindNode,
+  depth: number,
+  branchIndex: number | null,
+  x: number,
+  y: number,
+  prefix: string | undefined,
+  measureText: MeasureText,
+  palette: PaletteEntry[],
+  fontScale: number,
+  fontFamily: string,
+): LayoutNode {
+  const { metrics, width, height, image, extra } = measureNode(node, depth, measureText, fontScale);
+  const paletteEntry = branchIndex === null ? null : palette[branchIndex % palette.length]!;
+  const textAreaHeight = height - extra;
+  const equationY = y + textAreaHeight + EQUATION_HEIGHT / 2;
+  const imageTop = y + textAreaHeight + (node.equation === undefined ? 0 : EQUATION_HEIGHT) + IMAGE_GAP / 2;
+  return {
+    id: node.id,
+    text: node.text,
+    ...(node.spans === undefined ? {} : { spans: node.spans }),
+    markers: node.markers ? [...node.markers] : [],
+    labels: node.labels ? [...node.labels] : [],
+    ...(node.todo === undefined ? {} : { todo: node.todo }),
+    ...(prefix === undefined ? {} : { numberingPrefix: prefix }),
+    depth,
+    branchIndex,
+    x,
+    y,
+    width,
+    height,
+    centerX: x + width / 2,
+    centerY: y + height / 2,
+    contentCenterY: y + textAreaHeight / 2,
+    ...(image === null
+      ? {}
+      : {
+          image: {
+            src: node.image!.src,
+            x: x + (width - image.width) / 2,
+            y: imageTop,
+            width: image.width,
+            height: image.height,
+          },
+        }),
+    ...(node.equation === undefined ? {} : { equation: node.equation, equationY }),
+    ...(node.link === undefined ? {} : { link: node.link }),
+    hasAttachment: node.attachment !== undefined,
+    hasAudio: node.audio !== undefined,
+    fontFamily,
+    fontSize: metrics.fontSize,
+    fontWeight: metrics.fontWeight,
+    lineHeight: metrics.lineHeight,
+    fill: depth === 0 ? "#FFFFFF" : depth === 1 ? paletteEntry!.branch : paletteEntry!.child,
+    textColor: depth === 0 ? "#000000" : depth === 1 ? paletteEntry!.branchText : paletteEntry!.childText,
+    collapsed: node.collapsed === true,
+    hasChildren: node.children.length > 0,
+    hasNote: node.note !== undefined,
+    childIds: (node.collapsed ? [] : node.children).map((child) => child.id),
+    ...(node.summaries === undefined ? {} : { summaries: node.summaries.map((summary) => ({ ...summary })) }),
+    ...(node.callout === undefined ? {} : { callout: { id: node.callout.id, text: node.callout.text } }),
   };
 }
 
 export function layoutChart(document: NewMindDocument, measureText: MeasureText): ChartLayout {
   const nodes: LayoutNode[] = [];
+  const sheet = activeSheet(document);
+  const structure = activeStructure(document);
+  const compactScale = activeCompact(document) ? 0.68 : 1;
+  const theme = resolveTheme(sheet.theme);
+  const palette = paletteForTheme(sheet.theme);
+  const fontScale = Math.max(0.4, Math.min(2.5, theme.fontSize / DEFAULT_ROOT_FONT_SIZE));
+  const rootGap = ROOT_GAP * compactScale;
+  const otherGap = OTHER_GAP * compactScale;
+  const rootSiblingGap = ROOT_SIBLING_GAP * compactScale;
+  const otherSiblingGap = OTHER_SIBLING_GAP * compactScale;
 
   const place = (
     node: NewMindNode,
@@ -125,10 +294,11 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     branchIndex: number | null,
     x: number,
     top: number,
+    prefix?: string,
   ): number => {
-    const { metrics, width, height } = measureNode(node, depth, measureText);
+    const { height } = measureNode(node, depth, measureText, fontScale);
     const visibleChildren = node.collapsed ? [] : node.children;
-    const siblingGap = depth === 0 ? ROOT_SIBLING_GAP : OTHER_SIBLING_GAP;
+    const siblingGap = depth === 0 ? rootSiblingGap : otherSiblingGap;
     const childHeights = visibleChildren.map(() => 0);
     const childrenBlockHeight = (): number =>
       childHeights.reduce((sum, childHeight) => sum + childHeight, 0) +
@@ -136,9 +306,9 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
 
     // First pass measures each subtree without committing positions.
     const measureSubtree = (candidate: NewMindNode, candidateDepth: number): number => {
-      const own = measureNode(candidate, candidateDepth, measureText);
+      const own = measureNode(candidate, candidateDepth, measureText, fontScale);
       if (candidate.collapsed || candidate.children.length === 0) return own.height;
-      const gap = candidateDepth === 0 ? ROOT_SIBLING_GAP : OTHER_SIBLING_GAP;
+      const gap = candidateDepth === 0 ? rootSiblingGap : otherSiblingGap;
       const descendants = candidate.children.map((child) => measureSubtree(child, candidateDepth + 1));
       return Math.max(
         own.height,
@@ -151,40 +321,140 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
 
     const subtreeHeight = Math.max(height, childrenBlockHeight());
     const y = top + (subtreeHeight - height) / 2;
-    const palette = branchIndex === null ? null : BRANCH_PALETTE[branchIndex % BRANCH_PALETTE.length]!;
-    const layoutNode: LayoutNode = {
-      id: node.id,
-      text: node.text,
+    const layoutNode = buildLayoutNode(
+      node,
       depth,
       branchIndex,
       x,
       y,
-      width,
-      height,
-      centerX: x + width / 2,
-      centerY: y + height / 2,
-      fontFamily: metrics.fontFamily,
-      fontSize: metrics.fontSize,
-      fontWeight: metrics.fontWeight,
-      lineHeight: metrics.lineHeight,
-      fill: depth === 0 ? "#FFFFFF" : depth === 1 ? palette!.branch : palette!.child,
-      textColor: depth === 0 ? "#000000" : depth === 1 ? palette!.branchText : palette!.childText,
-      collapsed: node.collapsed === true,
-      hasChildren: node.children.length > 0,
-      hasNote: node.note !== undefined,
-    };
+      prefix,
+      measureText,
+      palette,
+      fontScale,
+      theme.fontFamily,
+    );
     nodes.push(layoutNode);
 
     let childTop = top + (subtreeHeight - childrenBlockHeight()) / 2;
     visibleChildren.forEach((child, index) => {
-      const childX = x + width + (depth === 0 ? ROOT_GAP : OTHER_GAP);
-      place(child, depth + 1, depth === 0 ? index : branchIndex, childX, childTop);
+      const childX = x + layoutNode.width + (depth === 0 ? rootGap : otherGap);
+      place(
+        child,
+        depth + 1,
+        depth === 0 ? index : branchIndex,
+        childX,
+        childTop,
+        numberingLabel(node.numbering, index),
+      );
       childTop += childHeights[index]! + siblingGap;
     });
     return subtreeHeight;
   };
 
-  place(document.root, 0, null, 0, 0);
+  const downGap = DOWN_GAP * compactScale;
+  const downDims = new Map<NewMindNode, { width: number; height: number }>();
+  const measureDown = (node: NewMindNode, depth: number): { width: number; height: number } => {
+    const cached = downDims.get(node);
+    if (cached) return cached;
+    const own = measureNode(node, depth, measureText, fontScale);
+    const children = node.collapsed ? [] : node.children;
+    if (children.length === 0) {
+      const size = { width: own.width, height: own.height };
+      downDims.set(node, size);
+      return size;
+    }
+    const sizes = children.map((child) => measureDown(child, depth + 1));
+    const rowWidth =
+      sizes.reduce((sum, size) => sum + size.width, 0) + Math.max(0, sizes.length - 1) * otherSiblingGap;
+    const size = {
+      width: Math.max(own.width, rowWidth),
+      height: own.height + downGap + Math.max(...sizes.map((entry) => entry.height)),
+    };
+    downDims.set(node, size);
+    return size;
+  };
+
+  const placeDown = (
+    node: NewMindNode,
+    depth: number,
+    branchIndex: number | null,
+    left: number,
+    top: number,
+    prefix?: string,
+  ): void => {
+    const own = measureNode(node, depth, measureText, fontScale);
+    const size = measureDown(node, depth);
+    const x = left + (size.width - own.width) / 2;
+    nodes.push(
+      buildLayoutNode(node, depth, branchIndex, x, top, prefix, measureText, palette, fontScale, theme.fontFamily),
+    );
+    const children = node.collapsed ? [] : node.children;
+    if (children.length === 0) return;
+    const sizes = children.map((child) => measureDown(child, depth + 1));
+    const rowWidth =
+      sizes.reduce((sum, entry) => sum + entry.width, 0) + Math.max(0, sizes.length - 1) * otherSiblingGap;
+    let childLeft = left + (size.width - rowWidth) / 2;
+    children.forEach((child, index) => {
+      placeDown(
+        child,
+        depth + 1,
+        depth === 0 ? index : branchIndex,
+        childLeft,
+        top + own.height + downGap,
+        numberingLabel(node.numbering, index),
+      );
+      childLeft += sizes[index]!.width + otherSiblingGap;
+    });
+  };
+
+  if (structure === "org-down") {
+    placeDown(document.root, 0, null, 0, 0);
+    for (const floating of sheet.floating ?? []) {
+      const position = floating.position;
+      if (position === undefined) continue;
+      placeDown(floating, 1, 0, position.x, position.y);
+    }
+  } else {
+    place(document.root, 0, null, 0, 0);
+    for (const floating of sheet.floating ?? []) {
+      const position = floating.position;
+      if (position === undefined) continue;
+      place(floating, 1, 0, position.x, position.y);
+    }
+  }
+
+  const mirrorNode = (node: LayoutNode, axis: number): void => {
+    const x = 2 * axis - (node.x + node.width);
+    node.x = x;
+    node.centerX = x + node.width / 2;
+    if (node.image) node.image.x = x + (node.width - node.image.width) / 2;
+  };
+  if (structure === "logic-left") {
+    const root = nodes.find((node) => node.depth === 0);
+    if (root) {
+      const axis = root.centerX;
+      const floatingIds = new Set((sheet.floating ?? []).map((node) => node.id));
+      // 浮动主题按自身位置摆放，不跟随结构镜像。
+      for (const node of nodes) if (node.depth > 0 && !floatingIds.has(node.id)) mirrorNode(node, axis);
+    }
+  } else if (structure === "mindmap") {
+    const root = nodes.find((node) => node.depth === 0);
+    if (root) {
+      const rootNode = document.root;
+      const leftIds = new Set<string>();
+      rootNode.children.forEach((child, index) => {
+        if (index % 2 === 0) return;
+        const collect = (candidate: NewMindNode): void => {
+          leftIds.add(candidate.id);
+          for (const entry of candidate.children) collect(entry);
+        };
+        collect(child);
+      });
+      for (const node of nodes) {
+        if (node.id !== rootNode.id && leftIds.has(node.id)) mirrorNode(node, root.centerX);
+      }
+    }
+  }
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
   const edges: LayoutEdge[] = [];
 
@@ -192,9 +462,9 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     const parent = nodeById.get(node.id)!;
     if (node.collapsed || node.children.length === 0) return;
 
-    if (depth === 0) {
+    if (depth === 0 && structure === "logic-right") {
       const stemX = parent.x + parent.width + ROOT_STEM;
-      const lastPalette = BRANCH_PALETTE[(node.children.length - 1) % BRANCH_PALETTE.length]!;
+      const lastPalette = palette[(node.children.length - 1) % palette.length]!;
       edges.push({
         id: `${node.id}:stem`,
         parentId: node.id,
@@ -208,20 +478,27 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     node.children.forEach((child, index) => {
       const childLayout = nodeById.get(child.id)!;
       const childBranchIndex = depth === 0 ? index : branchIndex;
-      const color = BRANCH_PALETTE[childBranchIndex! % BRANCH_PALETTE.length]!.branch;
+      const color = palette[childBranchIndex! % palette.length]!.branch;
       let path: string;
       let kind: LayoutEdge["kind"] = "topic";
-      if (depth === 0) {
-        const startX = parent.x + parent.width + ROOT_STEM;
-        const endX = childLayout.x;
-        const gap = endX - startX;
-        path = `M ${startX} ${parent.centerY} C ${startX} ${parent.centerY}, ${startX + gap * 0.45} ${childLayout.centerY}, ${endX - gap * 0.35} ${childLayout.centerY} H ${endX}`;
-        kind = "branch";
-      } else {
-        const startX = parent.x + parent.width;
+      if (structure === "org-down") {
+        const startY = parent.y + parent.height;
+        const endY = childLayout.y;
+        const control = Math.max(18, (endY - startY) / 2);
+        path = `M ${parent.centerX} ${startY} C ${parent.centerX} ${startY + control}, ${childLayout.centerX} ${endY - control}, ${childLayout.centerX} ${endY}`;
+        if (depth === 0) kind = "branch";
+      } else if (childLayout.centerX >= parent.centerX) {
+        const startX = parent.x + parent.width + (depth === 0 && structure === "logic-right" ? ROOT_STEM : 0);
         const endX = childLayout.x + 2;
         const control = (endX - startX) / 2;
         path = `M ${startX} ${parent.centerY} C ${startX + control} ${parent.centerY}, ${endX - control} ${childLayout.centerY}, ${endX} ${childLayout.centerY}`;
+        if (depth === 0) kind = "branch";
+      } else {
+        const startX = parent.x;
+        const endX = childLayout.x + childLayout.width - 2;
+        const control = (startX - endX) / 2;
+        path = `M ${startX} ${parent.centerY} C ${startX - control} ${parent.centerY}, ${endX + control} ${childLayout.centerY}, ${endX} ${childLayout.centerY}`;
+        if (depth === 0) kind = "branch";
       }
       edges.push({
         id: `${node.id}->${child.id}`,
@@ -235,15 +512,38 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     });
   };
   addEdges(document.root, 0, null);
+  for (const floating of sheet.floating ?? []) addEdges(floating, 1, 0);
 
-  const minX = Math.min(...nodes.map((node) => node.x));
-  const minY = Math.min(...nodes.map((node) => node.y));
-  const maxX = Math.max(...nodes.map((node) => node.x + node.width));
-  const maxY = Math.max(...nodes.map((node) => node.y + node.height));
+  let minX = Math.min(...nodes.map((node) => node.x));
+  let minY = Math.min(...nodes.map((node) => node.y));
+  let maxX = Math.max(...nodes.map((node) => node.x + node.width));
+  let maxY = Math.max(...nodes.map((node) => node.y + node.height));
+  for (const node of nodes) {
+    if (node.summaries && node.summaries.length > 0) {
+      const childRight = Math.max(
+        node.x + node.width,
+        ...node.childIds.map((id) => {
+          const child = nodeById.get(id);
+          return child ? child.x + child.width : 0;
+        }),
+      );
+      maxX = Math.max(maxX, childRight + 220);
+    }
+    if (node.callout) {
+      maxX = Math.max(maxX, node.x + node.width + 232);
+      minY = Math.min(minY, node.y - 70);
+    }
+  }
   return {
     nodes,
     edges,
     nodeById,
+    relationships: sheet.relationships ? sheet.relationships.map((item) => ({ ...item })) : [],
+    boundaries: sheet.boundaries
+      ? sheet.boundaries.map((item) => ({ ...item, topicIds: [...item.topicIds] }))
+      : [],
+    background: theme.background,
+    lineWidth: theme.lineWidth,
     bounds: { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY },
   };
 }

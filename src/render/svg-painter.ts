@@ -19,11 +19,22 @@ function setAttributes(target: Element, attributes: Record<string, string | numb
 }
 
 function appendBadge(group: SVGGElement, badge: SceneBadge): void {
+  const start = group.childElementCount;
   const isNote = badge.kind === "note";
+  const isCollapse = badge.kind === "collapse";
   const hit = element("circle");
   setAttributes(hit, { cx: badge.cx, cy: badge.cy, r: badge.r + 6, fill: "transparent" });
-  hit.setAttribute(isNote ? "data-note-id" : "data-collapse-id", badge.id.split(":")[0] ?? "");
-  hit.setAttribute("class", "newmind-badge-hit");
+  if (isNote) hit.setAttribute("data-note-id", badge.id.split(":")[0] ?? "");
+  if (isCollapse) hit.setAttribute("data-collapse-id", badge.id.split(":")[0] ?? "");
+  if (badge.kind === "link" && badge.href) hit.setAttribute("data-link-url", badge.href);
+  if (badge.kind === "attachment") hit.setAttribute("data-attachment-id", badge.id.split(":")[0] ?? "");
+  if (badge.kind === "audio") hit.setAttribute("data-audio-id", badge.id.split(":")[0] ?? "");
+  hit.setAttribute(
+    "class",
+    isNote || isCollapse || badge.kind === "link" || badge.kind === "attachment" || badge.kind === "audio"
+      ? "newmind-badge-hit"
+      : "newmind-marker",
+  );
   group.appendChild(hit);
 
   const circle = element("circle");
@@ -51,6 +62,7 @@ function appendBadge(group: SVGGElement, badge: SceneBadge): void {
       "pointer-events": "none",
     });
     group.appendChild(glyph);
+    applyBadgeOpacity(group, start, badge);
     return;
   }
 
@@ -61,13 +73,21 @@ function appendBadge(group: SVGGElement, badge: SceneBadge): void {
       y: badge.cy + 0.5,
       "text-anchor": "middle",
       "dominant-baseline": "central",
-      "font-size": 12,
+      "font-size": badge.kind === "marker" ? 10 : 12,
       "font-weight": 700,
       fill: badge.stroke ?? "#FFFFFF",
       "pointer-events": "none",
     });
     label.textContent = badge.label;
     group.appendChild(label);
+  }
+  applyBadgeOpacity(group, start, badge);
+}
+
+function applyBadgeOpacity(group: SVGGElement, start: number, badge: SceneBadge): void {
+  if (badge.opacity === undefined) return;
+  for (let index = start; index < group.childElementCount; index += 1) {
+    group.children[index]?.setAttribute("opacity", String(badge.opacity));
   }
 }
 
@@ -91,6 +111,16 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       "stroke-width": path.strokeWidth,
       "stroke-linecap": "butt",
     });
+    if (path.dash) element_.setAttribute("stroke-dasharray", path.dash.join(" "));
+    if (path.id.endsWith(":drop-line")) element_.setAttribute("class", "newmind-drop-line");
+    if (path.id.startsWith("relationship:") && !path.id.endsWith(":halo")) {
+      const relationshipId = path.id.slice("relationship:".length).replace(/:(hit|text)$/, "");
+      element_.setAttribute("data-relationship-id", relationshipId);
+      element_.setAttribute("class", path.id.endsWith(":hit") ? "newmind-relationship-hit" : "newmind-relationship");
+      element_.setAttribute("pointer-events", "stroke");
+      if (!path.id.endsWith(":hit")) element_.setAttribute("stroke-linecap", "round");
+    }
+    if (path.id.endsWith(":halo")) element_.setAttribute("pointer-events", "none");
     group.appendChild(element_);
   }
 
@@ -103,10 +133,28 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       height: box.height,
       rx: box.rx,
       fill: box.fill,
+      ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
     });
-    rect.setAttribute("data-node-id", box.id.slice(0, -":box".length));
-    rect.setAttribute("class", "newmind-node");
+    if (box.isNode) {
+      rect.setAttribute("data-node-id", box.id.slice(0, -":box".length));
+      rect.setAttribute("class", "newmind-node");
+    }
     group.appendChild(rect);
+  }
+
+  for (const image of scene.images) {
+    const node = element("image");
+    setAttributes(node, {
+      x: image.x,
+      y: image.y,
+      width: image.width,
+      height: image.height,
+      href: image.href,
+      preserveAspectRatio: "xMidYMid slice",
+      "pointer-events": "none",
+      ...(image.opacity === undefined ? {} : { opacity: image.opacity }),
+    });
+    group.appendChild(node);
   }
 
   for (const outline of scene.outlines) {
@@ -117,12 +165,14 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       width: outline.width,
       height: outline.height,
       rx: outline.rx,
-      fill: "none",
+      fill: outline.fill ?? "none",
       stroke: outline.stroke,
       "stroke-width": outline.strokeWidth,
       opacity: outline.opacity,
       "pointer-events": "none",
     });
+    if (outline.dash) rect.setAttribute("stroke-dasharray", outline.dash.join(" "));
+    if (outline.id.endsWith(":drop")) rect.setAttribute("class", "newmind-drop-target");
     group.appendChild(rect);
   }
 
@@ -138,13 +188,47 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       "font-weight": text.fontWeight,
       fill: text.fill,
       "pointer-events": "none",
+      ...(text.opacity === undefined ? {} : { opacity: text.opacity }),
     });
     node.setAttribute("xml:space", "preserve");
-    node.textContent = text.text;
+    const runs = text.runs;
+    if (runs && runs.length > 0) {
+      for (const run of runs) {
+        const tspan = element("tspan");
+        if (run.bold) tspan.setAttribute("font-weight", "700");
+        if (run.italic) tspan.setAttribute("font-style", "italic");
+        const decorations = [run.underline ? "underline" : "", run.strike ? "line-through" : ""].filter(Boolean);
+        if (decorations.length > 0) tspan.setAttribute("text-decoration", decorations.join(" "));
+        if (run.color) tspan.setAttribute("fill", run.color);
+        if (run.fontSize !== undefined) tspan.setAttribute("font-size", String(run.fontSize));
+        if (run.fontFamily !== undefined) tspan.setAttribute("font-family", run.fontFamily);
+        tspan.textContent = run.text;
+        node.appendChild(tspan);
+      }
+    } else {
+      node.textContent = text.text;
+    }
     group.appendChild(node);
   }
 
   for (const badge of scene.badges) appendBadge(group, badge);
+
+  for (const handle of scene.handles) {
+    const circle = element("circle");
+    setAttributes(circle, {
+      cx: handle.x,
+      cy: handle.y,
+      r: 6,
+      fill: "#FFFFFF",
+      stroke: "#2F80ED",
+      "stroke-width": 2,
+      "data-relationship-id": handle.relationshipId,
+      "data-relationship-handle": String(handle.index),
+      class: "newmind-relationship-handle",
+      "pointer-events": "all",
+    });
+    group.appendChild(circle);
+  }
 
   svg.replaceChildren(group);
 }
