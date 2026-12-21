@@ -350,7 +350,7 @@ describe("NewMindView 拖拽反馈", () => {
     return event;
   }
 
-  it("拖动分支主题时显示幽灵卡片，拖动中心主题时改为平移画布", async () => {
+  it("拖动分支主题时在槽位上画青色描边（不再有跟手卡片），拖动中心主题时改为平移画布", async () => {
     const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
     Object.defineProperty(canvas, "setPointerCapture", { value: () => {} });
     Object.defineProperty(canvas, "releasePointerCapture", { value: () => {} });
@@ -359,13 +359,10 @@ describe("NewMindView 拖拽反馈", () => {
     const child = nodes(harness.view).find((node) => node.getAttribute("data-node-id") !== "root")!;
     child.dispatchEvent(pointer("pointerdown", 100, 100));
     canvas.dispatchEvent(pointer("pointermove", 130, 130));
-    const ghost = canvas.querySelector(".newmind-drag-ghost");
-    expect(ghost).not.toBeNull();
-    expect(ghost?.textContent).toBeTruthy();
-    canvas.dispatchEvent(pointer("pointerup", 130, 130));
-    expect(ghost?.getAttribute("style")).toContain("opacity: 0");
-    await new Promise((resolve) => setTimeout(resolve, 220));
     expect(canvas.querySelector(".newmind-drag-ghost")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-slot")).not.toBeNull();
+    canvas.dispatchEvent(pointer("pointerup", 130, 130));
+    expect(canvas.querySelector(".newmind-drop-slot")).toBeNull();
 
     const root = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "root")!;
     root.dispatchEvent(pointer("pointerdown", 100, 100));
@@ -374,51 +371,268 @@ describe("NewMindView 拖拽反馈", () => {
     expect(canvas.classList.contains("is-panning")).toBe(false);
   });
 
-  it("以主题中线决定落到父级还是成为该主题的子级", () => {
-    const view = harness.view as unknown as {
-      viewport: { x: number; y: number; scale: number };
-      render: () => void;
-      layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
-      dropHintAt: (
-        x: number,
-        y: number,
-        dragId: string,
-      ) => { nodeId: string; mode: string } | null;
-    };
-    view.viewport = { x: 0, y: 0, scale: 1 };
-    view.render();
-    const node = view.layout.nodeById.get("topic-2")!;
-    expect(view.dropHintAt(node.centerX, node.centerY - 10, "topic-1")?.mode).toBe("before");
-    expect(view.dropHintAt(node.centerX, node.centerY + 10, "topic-1")?.mode).toBe("child");
-  });
+  const stubbedCanvases = new WeakSet<HTMLElement>();
+  function canvasFor(): HTMLElement {
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    if (!stubbedCanvases.has(canvas)) {
+      Object.defineProperty(canvas, "setPointerCapture", { value: () => {} });
+      Object.defineProperty(canvas, "releasePointerCapture", { value: () => {} });
+      Object.defineProperty(canvas, "hasPointerCapture", { value: () => false });
+      stubbedCanvases.add(canvas);
+    }
+    return canvas;
+  }
 
-  it("keeps the drop hint alive anywhere beside the parent, not just near its box", () => {
+  function readyView(): {
+    canvas: HTMLElement;
+    nodeById: Map<
+      string,
+      {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+        centerX: number;
+        centerY: number;
+        fill: string;
+        textColor: string;
+      }
+    >;
+  } {
     const view = harness.view as unknown as {
       viewport: { x: number; y: number; scale: number };
       render: () => void;
       layout: {
         nodeById: Map<
           string,
-          { id: string; x: number; y: number; width: number; height: number; childIds: string[] }
+          {
+            x: number;
+            y: number;
+            width: number;
+            height: number;
+            centerX: number;
+            centerY: number;
+            fill: string;
+            textColor: string;
+          }
         >;
       };
-      dropHintAt: (
-        x: number,
-        y: number,
-        dragId: string,
-      ) => { nodeId: string; mode: string; index?: number } | null;
     };
     view.viewport = { x: 0, y: 0, scale: 1 };
     view.render();
-    const root = view.layout.nodeById.get("root")!;
-    const children = root.childIds.map((id) => view.layout.nodeById.get(id)!);
-    const first = children[0]!;
-    const second = children[1]!;
-    const x = root.x + root.width + 24;
-    const y = (Math.max(first.y + first.height, second.y) + Math.min(first.y + first.height, second.y)) / 2;
-    const hint = view.dropHintAt(x, y, "topic-1-1");
-    expect(hint?.nodeId).toBe("root");
-    expect(hint?.mode).toBe("child");
+    return { canvas: canvasFor(), nodeById: view.layout.nodeById };
+  }
+
+  function dragNode(from: string, to: { x: number; y: number }): void {
+    const { canvas, nodeById } = readyView();
+    const source = nodeById.get(from)!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === from)!;
+    el.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    canvas.dispatchEvent(pointer("pointermove", to.x, to.y));
+    canvas.dispatchEvent(pointer("pointerup", to.x, to.y));
+  }
+
+  const order = (): string[] => documentOf(harness.view).root.children.map((child) => child.id);
+
+  it("拖到主题块上半部分插到它前面，下半部分插到它后面", () => {
+    const first = readyView();
+    const target = first.nodeById.get("topic-1")!;
+    dragNode("topic-3", { x: target.centerX, y: target.y + 6 });
+    expect(order()).toEqual(["topic-3", "topic-1", "topic-2", "topic-4"]);
+
+    const second = readyView();
+    const lower = second.nodeById.get("topic-2")!;
+    dragNode("topic-4", { x: lower.centerX, y: lower.y + lower.height - 6 });
+    expect(order()).toEqual(["topic-3", "topic-1", "topic-2", "topic-4"]);
+  });
+
+  it("拖到主题右侧通道里成为它的子级", () => {
+    const { nodeById } = readyView();
+    const parent = nodeById.get("topic-2")!;
+    const child = nodeById.get("topic-2-1")!;
+    dragNode("topic-4", { x: (parent.x + parent.width + child.x) / 2, y: child.y + 4 });
+    const topic2 = documentOf(harness.view).root.children.find((node) => node.id === "topic-2")!;
+    expect(topic2.children.map((node) => node.id)).toEqual(["topic-4", "topic-2-1"]);
+  });
+
+  it("拖到空白处变成浮动主题，落点保持抓取点相对位置", () => {
+    const { nodeById } = readyView();
+    const leader = nodeById.get("topic-3")!;
+    dragNode("topic-3", { x: 2200, y: 1400 });
+    const document = documentOf(harness.view);
+    expect(document.root.children.map((node) => node.id)).toEqual(["topic-1", "topic-2", "topic-4"]);
+    const floating = (document.sheets ?? []).flatMap((sheet) => sheet.floating ?? []);
+    expect(floating.map((node) => node.id)).toEqual(["topic-3"]);
+    // jsdom 里节点没有真实矩形，抓取点按 1、1 计算：落点 = 指针 - 卡片尺寸。
+    expect(floating[0]!.position).toEqual({
+      x: 2200 - leader.width,
+      y: 1400 - leader.height,
+    });
+  });
+
+  it("多选后拖动其中一个，整组按原顺序移动，并且只产生一步撤销", () => {
+    const selected = (id: string): void => {
+      const { nodeById } = readyView();
+      const element = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === id)!;
+      const event = new MouseEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: nodeById.get(id)!.centerX,
+        clientY: nodeById.get(id)!.centerY,
+        shiftKey: true,
+      });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      element.dispatchEvent(event);
+    };
+    selected("topic-3");
+    selected("topic-4");
+    // 每次 readyView 都重启视口：选中触发的 ensureVisible 会在 jsdom 里挪动视口。
+    const { canvas, nodeById } = readyView();
+    const target = nodeById.get("topic-1")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "topic-3")!;
+    el.dispatchEvent(pointer("pointerdown", nodeById.get("topic-3")!.centerX, nodeById.get("topic-3")!.centerY));
+    canvas.dispatchEvent(pointer("pointermove", target.centerX, target.y + 6));
+    const card = canvas.querySelector(".newmind-drag-card") as HTMLElement | null;
+    expect(card?.textContent).toContain("分支主题");
+    expect(card?.querySelector(".newmind-drag-card-count")?.textContent).toBe("+1");
+    // 选中的每个根都变成淡影，仍然只保留一份跟手卡和一枚落点胶囊。
+    expect(canvas.querySelector('[data-node-id="topic-3"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelector('[data-node-id="topic-4"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelectorAll(".newmind-drag-card")).toHaveLength(1);
+    expect(canvas.querySelectorAll(".newmind-drop-pill")).toHaveLength(1);
+    canvas.dispatchEvent(pointer("pointerup", target.centerX, target.y + 6));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+
+    expect(order()).toEqual(["topic-3", "topic-4", "topic-1", "topic-2"]);
+    press(window, { key: "z", ctrlKey: true });
+    expect(order()).toEqual(["topic-1", "topic-2", "topic-3", "topic-4"]);
+  });
+
+  it("拖动中显示原色半透明跟手卡、整层淡影和小胶囊，整图不重排，松手才落位", () => {
+    const { canvas, nodeById } = readyView();
+    const before = order();
+    const source = nodeById.get("topic-3")!;
+    const target = nodeById.get("topic-1")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "topic-3")!;
+    el.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    canvas.dispatchEvent(pointer("pointermove", target.centerX, target.y + 6));
+    const card = canvas.querySelector(".newmind-drag-card") as HTMLElement | null;
+    expect(card?.textContent).toBe("分支主题");
+    // 跟手卡就是原主题的颜色和文字，不加深色描边、不把字洗成灰色。
+    const probe = document.createElement("div");
+    probe.style.background = source.fill;
+    probe.style.color = source.textColor;
+    expect(card?.style.background).toBe(probe.style.background);
+    expect(card?.style.color).toBe(probe.style.color);
+    expect(card?.style.width).toBe(`${source.width}px`);
+    // 原位（含整棵子树）降到 30% 原色淡影；被抓住的根保留 2px 亮蓝轮廓。
+    expect(canvas.querySelector('[data-node-id="topic-3"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelector('[data-node-id="topic-3-1"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelector('[data-node-id="topic-1"]')?.getAttribute("opacity")).toBeNull();
+    const ghostOutline = canvas.querySelector(".newmind-drop-slot");
+    expect(ghostOutline?.getAttribute("stroke")).toBe("#2EBDFF");
+    expect(ghostOutline?.getAttribute("opacity")).toBe("1");
+    // 两个 18px 实心加号照常会亮，不随淡影一起变灰，也不退化成一个小蓝点。
+    const plusButtons = Array.from(canvas.querySelectorAll('[data-plus-id="topic-3"]'));
+    expect(plusButtons).toHaveLength(2);
+    for (const hit of plusButtons) {
+      const dot = hit.nextElementSibling!;
+      expect(dot.getAttribute("fill")).toBe("#479EED");
+      expect(dot.getAttribute("opacity")).toBeNull();
+    }
+    // 拖动中树序不变：重排只发生在松手后。
+    expect(order()).toEqual(before);
+    // 插入位置是一枚 50×18 的蓝色胶囊和一条引导线。
+    const pill = canvas.querySelector(".newmind-drop-pill");
+    expect(pill?.getAttribute("width")).toBe("50");
+    expect(pill?.getAttribute("height")).toBe("18");
+    expect(pill?.getAttribute("rx")).toBe("9");
+    expect(canvas.querySelectorAll(".newmind-drop-pill")).toHaveLength(1);
+    expect(canvas.querySelector(".newmind-drop-line")).not.toBeNull();
+    canvas.dispatchEvent(pointer("pointerup", target.centerX, target.y + 6));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-pill")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-line")).toBeNull();
+    expect(canvas.querySelector('[data-node-id="topic-3"]')?.getAttribute("opacity")).toBeNull();
+    expect(order()[0]).toBe("topic-3");
+  });
+
+  it("拖到主题右侧成为子主题：画蓝色胶囊与父主题连线，不画整槽框，松手后落入该主题", () => {
+    const { canvas, nodeById } = readyView();
+    const source = nodeById.get("topic-3")!;
+    const parent = nodeById.get("topic-2")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "topic-3")!;
+    el.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    // 父主题右缘与现有子主题列之间的走廊是“成为子主题”的落点。
+    canvas.dispatchEvent(pointer("pointermove", parent.x + parent.width + 36, parent.centerY));
+    const pills = canvas.querySelectorAll(".newmind-drop-pill");
+    expect(pills).toHaveLength(1);
+    const pill = pills[0]!;
+    expect(pill.getAttribute("width")).toBe("50");
+    expect(pill.getAttribute("height")).toBe("18");
+    expect(pill.getAttribute("rx")).toBe("9");
+    expect(pill.getAttribute("fill")).toBe("#2EBDFF");
+    // 胶囊贴住新子级列的首端，而不是围出一整座槽位框。
+    expect(Number(pill.getAttribute("x"))).toBe(parent.x + parent.width + 52);
+    const line = canvas.querySelector(".newmind-drop-line");
+    expect(line?.getAttribute("stroke")).toBe("#2EBDFF");
+    expect(line?.getAttribute("d")).toBeTruthy();
+    expect(canvas.querySelector(".newmind-drop-frame-child")).toBeNull();
+    expect(canvas.querySelector('[data-plus-id="topic-2:plus-child"]')).toBeNull();
+    // 拖动中树序仍不变，落位发生在松手之后。
+    expect(order()).toEqual(["topic-1", "topic-2", "topic-3", "topic-4"]);
+    canvas.dispatchEvent(pointer("pointerup", parent.x + parent.width + 36, parent.centerY));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-pill")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-line")).toBeNull();
+    expect(order()).toEqual(["topic-1", "topic-2", "topic-4"]);
+    const parentAfter = documentOf(harness.view).root.children.find((node) => node.id === "topic-2")!;
+    expect(parentAfter.children.map((node) => node.id)).toContain("topic-3");
+  });
+
+  it("拖到空白处：原位仍是淡影、跟手卡保持原色，不出现蓝框或提示文案", () => {
+    const { canvas, nodeById } = readyView();
+    const source = nodeById.get("topic-3")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "topic-3")!;
+    el.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    canvas.dispatchEvent(pointer("pointermove", 2200, 1400));
+    const card = canvas.querySelector(".newmind-drag-card") as HTMLElement | null;
+    const probe = document.createElement("div");
+    probe.style.background = source.fill;
+    expect(card?.style.background).toBe(probe.style.background);
+    expect(canvas.querySelector('[data-node-id="topic-3"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelector('[data-node-id="topic-3-1"]')?.getAttribute("opacity")).toBe("0.3");
+    expect(canvas.querySelector(".newmind-drop-frame")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-pill")).toBeNull();
+    expect(canvas.querySelector(".newmind-drop-target")).toBeNull();
+    // 跟手卡没有附加的虚线框、阴影或提示文字；文字单独包一层负责裁切，多选计数角标挂在卡片上才能伸出边界。
+    expect(Array.from(card!.children).map((child) => child.className)).toEqual(["newmind-drag-card-label"]);
+    const rawSource = documentOf(harness.view).root.children.find((node) => node.id === "topic-3")!;
+    expect(card!.firstElementChild!.textContent).toBe(rawSource.text);
+    expect(card!.querySelector(".newmind-drag-card-count")).toBeNull();
+    expect(canvas.textContent).not.toContain("松手");
+    expect(documentOf(harness.view).root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      "topic-2",
+      "topic-3",
+      "topic-4",
+    ]);
+    canvas.dispatchEvent(pointer("pointerup", 2200, 1400));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+  });
+
+  it("拖拽过程中按 Esc 取消，文档不变", () => {
+    const { canvas, nodeById } = readyView();
+    const before = order();
+    const source = nodeById.get("topic-3")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "topic-3")!;
+    el.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    canvas.dispatchEvent(pointer("pointermove", 2200, 1400));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    canvas.dispatchEvent(pointer("pointerup", 2200, 1400));
+    expect(order()).toEqual(before);
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
   });
 });
 

@@ -4,7 +4,10 @@ import { parseNewMindMarkdown } from "../src/model/file-format";
 import { createNode, ensureSheets, type NewMindDocument } from "../src/model/document";
 import { layoutChart, type MeasureText } from "../src/layout/layout-chart";
 import { paletteForTheme } from "../src/model/themes";
+import { buildDocumentIndex } from "../src/layout/drop-target";
+import { DROP_BLUE, draggedBounds, dropIndicator, floatingSlot } from "../src/layout/drop-geometry";
 import { buildScene } from "../src/render/scene";
+import { buildDragPreview } from "../src/model/drag-preview";
 
 const measure: MeasureText = (text, style) => {
   let width = 0;
@@ -313,44 +316,305 @@ describe("buildScene", () => {
     expect(scene.badges.filter((badge) => ["link", "attachment", "audio"].includes(badge.kind))).toHaveLength(3);
   });
 
-  it("highlights multiple selected nodes and draws drop and marquee hints", () => {
-    const layout = layoutChart(referenceDocument(), measure);
+  it("highlights selected nodes while the dragged root becomes a faded ghost with live add buttons", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const parent = layout.nodeById.get("topic-2")!;
+    const slot = { x: parent.x + parent.width + 8, y: parent.y, width: 120, height: 40 };
+    const draggedRect = draggedBounds(layout, ["topic-1"])!;
+    const indicator = dropIndicator({
+      layout,
+      index: buildDocumentIndex(document),
+      target: { kind: "child", parentId: "topic-2", index: 0 },
+      structure: layout.structure,
+      pointer: { x: parent.x + parent.width + 20, y: parent.centerY },
+      draggedRect,
+      floatingSlot: null,
+      childSlot: slot,
+      draggedIds: ["topic-1"],
+    });
     const scene = buildScene(layout, {
       selectedId: "root",
       selectedIds: ["topic-1", "topic-2"],
-      dropHint: { nodeId: "topic-2", mode: "child" },
+      dropIndicator: indicator,
       marquee: { x: 10, y: 20, width: 120, height: 80 },
-      draggedId: "topic-1",
+      draggedIds: ["topic-1"],
     });
-    expect(scene.outlines.some((outline) => outline.id === "topic-1:selection")).toBe(true);
+    // 被拖的根不再叠普通选择白框；留下的其它选中项仍保留白框。
+    expect(scene.outlines.some((outline) => outline.id === "topic-1:selection")).toBe(false);
     expect(scene.outlines.some((outline) => outline.id === "topic-2:selection")).toBe(true);
-    expect(scene.outlines.some((outline) => outline.id === "topic-2:drop")).toBe(true);
-    expect(scene.outlines.find((outline) => outline.id === "topic-2:drop")?.strokeWidth).toBe(3);
-    expect(scene.outlines.some((outline) => outline.id === "topic-1:drag-source")).toBe(true);
-    expect(scene.boxes.find((box) => box.id === "topic-1:box")?.opacity).toBe(0.18);
-    expect(scene.badges.some((badge) => badge.id === "topic-2:drop-plus")).toBe(false);
-    expect(scene.paths.some((path) => path.id === "topic-2:drop-leader" && path.strokeWidth === 3)).toBe(true);
-    expect(scene.boxes.find((box) => box.id === "topic-2:drop-placeholder")?.fill).toBe("#2F80ED");
-    expect(scene.texts.find((text) => text.id === "topic-2:drop-placeholder-text")?.text).toBe("分支主题");
+    // 子级落点只画胶囊与父主题连线，不再围出整座槽位框或加号。
+    expect(scene.outlines.some((outline) => outline.id === "drop-frame-child")).toBe(false);
+    expect(scene.badges.some((badge) => badge.id === "topic-2:plus-child")).toBe(false);
+    expect(scene.boxes.find((box) => box.id === "drop-bar")).toMatchObject({
+      fill: DROP_BLUE,
+      x: slot.x,
+      y: slot.y + slot.height / 2 - 9,
+      width: 50,
+      height: 18,
+      rx: 9,
+    });
+    expect(scene.paths.find((path) => path.id === "drop-stub")).toMatchObject({
+      stroke: DROP_BLUE,
+      strokeWidth: 2,
+    });
+    expect(scene.outlines.some((outline) => outline.id === "topic-1:drag-source")).toBe(false);
+    // 原位是整层降到 30% 的原色淡影，轮廓和两个加号保持全亮；跟手卡由视图层 DOM 负责。
+    expect(scene.outlines.find((outline) => outline.id === "topic-1:drop-slot")).toMatchObject({
+      stroke: DROP_BLUE,
+      opacity: 1,
+    });
+    for (const kind of ["child", "sibling"] as const) {
+      expect(scene.badges).toContainEqual(
+        expect.objectContaining({
+          id: `topic-1:plus-${kind}`,
+          kind: "plus",
+          fill: "#479EED",
+          stroke: null,
+          r: 10,
+        }),
+      );
+    }
+    for (const badge of scene.badges.filter((item) => item.kind === "plus")) {
+      expect(badge.opacity).toBeUndefined();
+    }
+    const ghost = scene.boxes.find((box) => box.id === "topic-1:box");
+    expect(ghost?.fill).toBe(layout.nodeById.get("topic-1")!.fill);
+    expect(ghost?.opacity).toBe(0.3);
+    for (const text of scene.texts.filter((entry) => entry.id.startsWith("topic-1:"))) {
+      expect(text.opacity).toBe(0.3);
+      expect(text.fill).toBe(layout.nodeById.get("topic-1")!.textColor);
+    }
     const marquee = scene.outlines.find((outline) => outline.id === "marquee")!;
     expect(marquee).toMatchObject({ x: 10, y: 20, width: 120, height: 80, fill: "rgba(242, 184, 4, 0.08)" });
   });
 
-  it("previews a sibling drop beside the parent instead of on top of the target", () => {
-    const layout = layoutChart(referenceDocument(), measure);
-    const parent = layout.nodeById.get("root")!;
-    const target = layout.nodeById.get("topic-2")!;
+  it("fades the whole dragged subtree at its source without fading connections or live badges of other nodes", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const ghostIds = ["topic-1", "topic-1-1"];
+    const scene = buildScene(layout, { selectedId: null, draggedIds: ["topic-1"], ghostIds });
+    const faded = (opacity: number | undefined): number => opacity ?? 1;
+    expect(scene.boxes.find((box) => box.id === "topic-1-1:box")?.opacity).toBe(0.3);
+    expect(scene.texts.find((text) => text.id === "topic-1-1:line:0")?.opacity).toBe(0.3);
+    expect(scene.paths.find((path) => path.id === "root->topic-1")?.opacity).toBe(0.3);
+    expect(scene.paths.find((path) => path.id === "topic-1->topic-1-1")?.opacity).toBe(0.3);
+    expect(scene.paths.find((path) => path.id === "root->topic-2")?.opacity).toBeUndefined();
+    expect(scene.paths.find((path) => path.id === "topic-2->topic-2-1")?.opacity).toBeUndefined();
+    expect(scene.outlines.find((outline) => outline.id === "topic-1:drop-slot")?.opacity).toBe(1);
+    expect(scene.boxes.find((box) => box.id === "topic-2:box")?.opacity).toBeUndefined();
+    expect(scene.texts.find((text) => text.id === "topic-2-1:line:0")?.opacity).toBeUndefined();
+    expect(faded(scene.badges.find((badge) => badge.id === "topic-1:plus-child")?.opacity)).toBe(1);
+    expect(faded(scene.badges.find((badge) => badge.id === "topic-1:plus-sibling")?.opacity)).toBe(1);
+  });
+
+  it("同级插入时在两棵兄弟子树之间的树缝里画 50×18 胶囊条，并从父主题连一条短线", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const target = layout.nodeById.get("topic-3")!;
+    const draggedRect = draggedBounds(layout, ["topic-1"])!;
+    const pointer = { x: target.x, y: target.y };
+    const indicator = dropIndicator({
+      layout,
+      index: buildDocumentIndex(document),
+      target: { kind: "sibling", anchorId: "topic-3", side: "before" },
+      structure: layout.structure,
+      pointer,
+      draggedRect,
+      floatingSlot: floatingSlot(draggedRect, pointer, 0.5, 0.5),
+      childSlot: null,
+      draggedIds: ["topic-1"],
+    });
     const scene = buildScene(layout, {
       selectedId: null,
-      dropHint: { nodeId: "topic-2", mode: "before", index: 1 },
-      draggedId: "topic-1",
+      dropIndicator: indicator,
+      draggedIds: ["topic-1"],
     });
-    const box = scene.boxes.find((entry) => entry.id === "root:drop-placeholder")!;
-    expect(box.x).toBeGreaterThan(parent.x + parent.width);
-    expect(box.x + box.width).toBeLessThanOrEqual(target.x);
-    expect(box.y).toBeLessThan(target.y);
-    expect(scene.paths.some((path) => path.id === "root:drop-leader")).toBe(true);
-    expect(scene.paths.some((path) => path.id === "topic-2:drop-line")).toBe(false);
+    const bar = scene.boxes.find((entry) => entry.id === "drop-bar")!;
+    // topic-2 子树占 y=160..250，topic-3 子树占 y=320..410：落点是两颗未移动兄弟之间的正中 285。
+    expect(indicator.kind === "sibling" && indicator.bar).toMatchObject({
+      x: target.x,
+      y: 276,
+      width: 50,
+      height: 18,
+      rx: 9,
+    });
+    expect(bar).toMatchObject({ fill: DROP_BLUE, x: target.x, y: 276, width: 50, height: 18, rx: 9 });
+    const stub = scene.paths.find((path) => path.id === "drop-stub");
+    expect(stub?.d).toContain("285");
+    expect(scene.outlines.some((outline) => outline.id === "topic-2:drop-parent")).toBe(false);
+  });
+
+  it("拖成子主题时在子级列首端画 50×18 蓝色胶囊，并用同色曲线接回父主题", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const parent = layout.nodeById.get("topic-2")!;
+    const target = { kind: "child", parentId: "topic-2", index: 0 } as const;
+    // 跑真实临时布局取槽位：topic-2 已有 topic-2-1，新插入的 topic-3 在它的上方。
+    const slot = draggedBounds(layoutChart(buildDragPreview(document, ["topic-3"], target), measure), ["topic-3"])!;
+    expect(slot.x).toBe(parent.x + parent.width + 52);
+    const draggedRect = draggedBounds(layout, ["topic-3"])!;
+    const indicator = dropIndicator({
+      layout,
+      index: buildDocumentIndex(document),
+      target,
+      structure: layout.structure,
+      pointer: { x: parent.x + parent.width + 52, y: parent.centerY },
+      draggedRect,
+      floatingSlot: floatingSlot(draggedRect, { x: parent.x + parent.width + 52, y: parent.centerY }, 0.5, 1),
+      childSlot: slot,
+      draggedIds: ["topic-3"],
+    });
+    const startX = parent.x + parent.width;
+    const startY = parent.centerY;
+    const endY = slot.y + slot.height / 2;
+    const control = (slot.x - startX) / 2;
+    const stub = `M ${startX} ${startY} C ${startX + control} ${startY}, ${slot.x - control} ${endY}, ${slot.x} ${endY}`;
+    // 胶囊贴着槽位（新子级列）的左缘、对准新子级的中心线，而不是居中或在左缘内缩一半。
+    expect(indicator).toMatchObject({
+      kind: "child",
+      parentId: "topic-2",
+      bar: { x: slot.x, y: endY - 9, width: 50, height: 18, rx: 9 },
+      stub: { d: stub },
+    });
+    const scene = buildScene(layout, { selectedId: null, dropIndicator: indicator, draggedIds: ["topic-3"] });
+    expect(scene.boxes.find((box) => box.id === "drop-bar")).toMatchObject({
+      fill: DROP_BLUE,
+      x: slot.x,
+      y: endY - 9,
+      width: 50,
+      height: 18,
+      rx: 9,
+    });
+    expect(scene.paths.find((path) => path.id === "drop-stub")).toMatchObject({
+      stroke: DROP_BLUE,
+      strokeWidth: 2,
+      d: stub,
+    });
+    expect(scene.outlines.some((outline) => outline.id.startsWith("drop-"))).toBe(false);
+    expect(scene.badges.some((badge) => badge.kind === "plus" && badge.id.startsWith("topic-2:"))).toBe(false);
+  });
+
+  it("左侧和向下生长的子级胶囊贴住新子级列的靠父侧边缘，并分别向左、向下连接父主题", () => {
+    const leftDoc = referenceDocument();
+    leftDoc.structure = "logic-left";
+    const leftLayout = layoutChart(leftDoc, measure);
+    const leftParent = leftLayout.nodeById.get("topic-2")!;
+    const leftSlot = {
+      x: leftParent.x - 52 - 156,
+      y: leftParent.centerY - 32,
+      width: 156,
+      height: 64,
+    };
+    const left = dropIndicator({
+      layout: leftLayout,
+      index: buildDocumentIndex(leftDoc),
+      target: { kind: "child", parentId: "topic-2", index: 0 },
+      structure: leftLayout.structure,
+      pointer: { x: leftParent.x - 30, y: leftParent.centerY },
+      draggedRect: draggedBounds(leftLayout, ["topic-3"]),
+      floatingSlot: null,
+      childSlot: leftSlot,
+      draggedIds: ["topic-3"],
+    });
+    // 胶囊的右缘与槽位右缘齐平，紧邻父主题；连线从父主题左边中点水平向左。
+    expect(left).toMatchObject({
+      kind: "child",
+      bar: {
+        x: leftSlot.x + leftSlot.width - 50,
+        y: leftParent.centerY - 9,
+        width: 50,
+        height: 18,
+        rx: 9,
+      },
+      stub: {
+        d: `M ${leftParent.x} ${leftParent.centerY} C ${leftParent.x - 26} ${leftParent.centerY}, ${leftParent.x - 26} ${leftParent.centerY}, ${leftParent.x - 52} ${leftParent.centerY}`,
+      },
+    });
+
+    const downDoc = referenceDocument();
+    downDoc.structure = "org-down";
+    const downLayout = layoutChart(downDoc, measure);
+    const downParent = downLayout.nodeById.get("topic-2")!;
+    const downSlot = {
+      x: downParent.centerX - 78,
+      y: downParent.y + downParent.height + 84,
+      width: 156,
+      height: 64,
+    };
+    const down = dropIndicator({
+      layout: downLayout,
+      index: buildDocumentIndex(downDoc),
+      target: { kind: "child", parentId: "topic-2", index: 0 },
+      structure: downLayout.structure,
+      pointer: { x: downParent.centerX, y: downParent.y + downParent.height + 10 },
+      draggedRect: draggedBounds(downLayout, ["topic-3"]),
+      floatingSlot: null,
+      childSlot: downSlot,
+      draggedIds: ["topic-3"],
+    });
+    // 竖向胶囊的顶缘贴住新子级槽位上端；父主题底部中点的连线向下落到胶囊顶缘中点。
+    const top = downSlot.y;
+    const bottom = downParent.y + downParent.height;
+    expect(down).toMatchObject({
+      kind: "child",
+      bar: { x: downParent.centerX - 9, y: top, width: 18, height: 50, rx: 9 },
+      stub: {
+        d: `M ${downParent.centerX} ${bottom} C ${downParent.centerX} ${bottom + 42}, ${downParent.centerX} ${top - 42}, ${downParent.centerX} ${top}`,
+      },
+    });
+  });
+
+  it("计算同级树缝时跳过正在拖动的兄弟，首尾按现有间距的一半预留", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const index = buildDocumentIndex(document);
+    const draggedRect = draggedBounds(layout, ["topic-3"])!;
+    const indicatorFor = (anchorId: string, side: "before" | "after", draggedIds: string[]) => {
+      const target = layout.nodeById.get(anchorId)!;
+      return dropIndicator({
+        layout,
+        index,
+        target: { kind: "sibling", anchorId, side },
+        structure: layout.structure,
+        pointer: { x: target.x, y: target.y },
+        draggedRect,
+        floatingSlot: null,
+        childSlot: null,
+        draggedIds,
+      });
+    };
+    // 拖动 topic-3 时，它原来的位置不能当作 topic-2 的上一位邻居：上一位是 topic-1。
+    const beforeTopic2 = indicatorFor("topic-2", "before", ["topic-3"]);
+    expect(beforeTopic2.kind === "sibling" && beforeTopic2.bar.y).toBe(116);
+    // topic-3 后面的有效邻居是 topic-4：缝隙在 topic-2 底 250 与 topic-4 顶 480 之间 = 365。
+    const afterTopic2 = indicatorFor("topic-2", "after", ["topic-3"]);
+    expect(afterTopic2.kind === "sibling" && afterTopic2.bar.y).toBe(356);
+    // 没有可参照的邻居时按布局的标准根分支间距 70 预留一半：topic-1 底 90 + 35 = 125。
+    const alone = indicatorFor("topic-1", "after", ["topic-2", "topic-3", "topic-4"]);
+    expect(alone.kind === "sibling" && alone.bar.y).toBe(116);
+  });
+
+  it("空白落点只有跟手卡本身，不再画虚线框或文字提示", () => {
+    const document = referenceDocument();
+    const layout = layoutChart(document, measure);
+    const draggedRect = draggedBounds(layout, ["topic-1"])!;
+    const point = { x: 1800, y: 900 };
+    const indicator = dropIndicator({
+      layout,
+      index: buildDocumentIndex(document),
+      target: { kind: "floating", x: point.x, y: point.y },
+      structure: layout.structure,
+      pointer: point,
+      draggedRect,
+      floatingSlot: floatingSlot(draggedRect, point, 0.5, 0.5),
+      childSlot: null,
+      draggedIds: ["topic-1"],
+    });
+    expect(indicator.kind).toBe("floating");
+    const scene = buildScene(layout, { selectedId: null, dropIndicator: indicator, draggedIds: ["topic-1"] });
+    expect(scene.outlines.some((outline) => outline.id.startsWith("drop-"))).toBe(false);
+    expect(scene.texts.some((text) => text.text.includes("浮动主题"))).toBe(false);
   });
   it("applies theme background, line width and scaled font sizes", () => {
     const document = referenceDocument();

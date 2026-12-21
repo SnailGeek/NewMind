@@ -310,6 +310,63 @@ describe("ChartStore", () => {
     expect(unchanged.changed).toBe(false);
   });
 
+  it("moves a group of topics as one undoable step and keeps their order", () => {
+    const store = new ChartStore(fixture(), idSequence());
+    const result = store.execute({
+      type: "move-nodes",
+      ids: ["first", "first-child"],
+      parentId: "second",
+      index: 0,
+    });
+    expect(result.changed).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["second"]);
+    // 祖先已入组时整棵带走，后代不会再被单独移动一次。
+    expect(store.getState().document.root.children[0]!.children.map((node) => node.id)).toEqual([
+      "first",
+      "second-child",
+    ]);
+    expect(store.getState().selectedId).toBe("first");
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["first", "second"]);
+
+    // 同父内整组前移：插入点要扣掉排在它前面的组员。
+    const reorder = new ChartStore(
+      {
+        version: 2,
+        root: Object.assign(createNode("中心", "root"), {
+          children: [createNode("一", "a"), createNode("二", "b"), createNode("三", "c")],
+        }),
+      },
+      idSequence(),
+    );
+    reorder.execute({ type: "move-nodes", ids: ["a", "b"], parentId: "root", index: 3 });
+    expect(reorder.getState().document.root.children.map((node) => node.id)).toEqual(["c", "a", "b"]);
+  });
+
+  it("refuses to move a group into one of its own members", () => {
+    const store = new ChartStore(fixture(), idSequence());
+    const result = store.execute({
+      type: "move-nodes",
+      ids: ["second", "second-child"],
+      parentId: "second-child",
+      index: 0,
+    });
+    expect(result.changed).toBe(false);
+  });
+
+  it("moves a group out to floating topics with staggered positions", () => {
+    const store = new ChartStore(fixture(), idSequence());
+    store.execute({ type: "move-nodes-to-floating", ids: ["first", "second"], x: 300, y: 200 });
+    const root = store.getState().document.root;
+    expect(root.children).toHaveLength(0);
+    const floating = store.getState().document.sheets?.[0]?.floating ?? [];
+    expect(floating.map((node) => node.id)).toEqual(["first", "second"]);
+    expect(floating[0]!.position).toEqual({ x: 300, y: 200 });
+    expect(floating[1]!.position).toEqual({ x: 326, y: 226 });
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["first", "second"]);
+  });
+
   it("pastes copied subtrees with fresh ids and keeps the structure", () => {
     const store = new ChartStore(fixture(), idSequence());
     const source = store.getState().document.root.children[0]!;

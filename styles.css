@@ -170,41 +170,70 @@
   cursor: move;
 }
 
-.newmind-drag-ghost {
+.newmind-drag-card {
   position: absolute;
+  left: 0;
+  top: 0;
   z-index: 4;
   display: flex;
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
   padding: 0 14px;
-  border: 1px solid rgba(255, 255, 255, 0.38);
-  box-shadow:
-    0 18px 38px rgba(0, 0, 0, 0.28),
-    0 3px 8px rgba(0, 0, 0, 0.22);
-  opacity: 0;
+  /* 跟手卡是原位主题的 70% 半透明复制：没有白边或投影，下面的节点和连线会透出来。 */
+  border: none;
+  box-shadow: none;
+  opacity: 0.7;
+  /* 多选角标挂在卡片右上角、伸出边界一点，不能被卡片的文字裁切区切掉。 */
+  overflow: visible;
+  pointer-events: none;
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+}
+
+.newmind-drag-card-label {
+  display: block;
+  width: 100%;
   overflow: hidden;
   text-align: center;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  line-height: 1.25;
+}
+
+.newmind-drag-card-count {
+  position: absolute;
+  right: -8px;
+  top: -8px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 10px;
+  background: #2ebdff;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+.newmind-drop-slot {
   pointer-events: none;
-  transform: translate(-50%, -50%) scale(0.96);
-  transition:
-    opacity 120ms ease,
-    transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  will-change: left, top, transform;
+  animation: newmind-drop-slot-in 120ms ease-out;
 }
 
-.newmind-drag-ghost.is-visible {
-  opacity: 0.86;
-  transform: translate(-50%, -50%) scale(1.03);
-}
-
-.newmind-drop-target {
+.newmind-drop-pill {
+  pointer-events: none;
   transform-box: fill-box;
   transform-origin: center;
-  animation: newmind-drop-pulse 900ms ease-in-out infinite;
+  animation: newmind-drop-pill-in 120ms ease-out;
+}
+
+.newmind-plus-hit {
+  cursor: pointer;
+}
+
+.newmind-drop-frame {
+  pointer-events: none;
+  animation: newmind-drop-frame-in 120ms ease-out;
 }
 
 .newmind-drop-line {
@@ -212,15 +241,32 @@
   animation: newmind-drop-line-in 120ms ease-out;
 }
 
-@keyframes newmind-drop-pulse {
-  0%,
-  100% {
-    opacity: 0.72;
+@keyframes newmind-drop-slot-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes newmind-drop-pill-in {
+  from {
+    opacity: 0;
+    transform: scale(0.7);
+  }
+  to {
+    opacity: 1;
     transform: scale(1);
   }
-  50% {
+}
+
+@keyframes newmind-drop-frame-in {
+  from {
+    opacity: 0;
+  }
+  to {
     opacity: 1;
-    transform: scale(1.012);
   }
 }
 

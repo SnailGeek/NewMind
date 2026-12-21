@@ -4,6 +4,7 @@ import type {
   NewMindNode,
   Numbering,
   Relationship,
+  StructureType,
   TextSpan,
   TopicImage,
   TopicSummary,
@@ -85,6 +86,10 @@ export type ChartLayout = {
   nodeById: ReadonlyMap<string, LayoutNode>;
   relationships: Relationship[];
   boundaries: Boundary[];
+  /** 本图实际使用的结构，拖拽落点判定与插入指示条方向都依赖它。 */
+  structure: StructureType;
+  /** 同级主题之间的标准间距；没有可参照邻居时，拖拽胶囊按一半预留落点。 */
+  siblingGap: { root: number; other: number };
   background: string;
   lineWidth: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
@@ -542,6 +547,8 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     boundaries: sheet.boundaries
       ? sheet.boundaries.map((item) => ({ ...item, topicIds: [...item.topicIds] }))
       : [],
+    structure,
+    siblingGap: { root: rootSiblingGap, other: otherSiblingGap },
     background: theme.background,
     lineWidth: theme.lineWidth,
     bounds: { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY },

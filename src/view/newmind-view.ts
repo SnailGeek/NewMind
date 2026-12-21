@@ -34,6 +34,17 @@ import {
   type LayoutNode,
   type MeasureText,
 } from "../layout/layout-chart";
+import { buildDocumentIndex, resolveDropTarget, type DocumentIndex, type DropTarget } from "../layout/drop-target";
+import {
+  draggedBounds,
+  dropIndicator,
+  floatingSlot,
+  indicatorKey,
+  type DropIndicator,
+  type DropRect,
+  type DropGeometryOptions,
+} from "../layout/drop-geometry";
+import { buildDragPreview } from "../model/drag-preview";
 import { NoteModal } from "./note-modal";
 import { NotesOverviewModal } from "./notes-overview-modal";
 import { OutlinerModal } from "./outliner-modal";
@@ -118,19 +129,22 @@ export class NewMindView extends TextFileView {
     | null = null;
   private dragGrabX = 0.5;
   private dragGrabY = 0.5;
-  private dropHint: {
-    nodeId: string;
-    mode: "child" | "before" | "after";
-    index?: number;
-    pointer?: { x: number; y: number };
-  } | null = null;
-  private dragGhostEl: HTMLDivElement | null = null;
-  private dragGhostX = 0;
-  private dragGhostY = 0;
-  private dragGhostTargetX = 0;
-  private dragGhostTargetY = 0;
-  private dragGhostFrame = 0;
-  private dragGhostSettleTimer: number | null = null;
+  /** 当前落点（松手即生效）；在指针暂停/抬起时据此提交。 */
+  private dropTarget: DropTarget | null = null;
+  /** 拖动中要画的指示器（胶囊/槽框/虚线框），落点不变就不重画。 */
+  private dragIndicator: DropIndicator | null = null;
+  /** 拖拽开始时的布局与文档快照：落点解析始终基于它，拖动中布局不变。 */
+  private dragBaseLayout: ChartLayout | null = null;
+  private dragBaseDocument: NewMindDocument | null = null;
+  private dragBaseIndex: DocumentIndex | null = null;
+  private dragIds: string[] = [];
+  /** 拖到画布边缘时自动平移视口：rAF 循环与最后一次指针位置。 */
+  private dragScrollFrame = 0;
+  private dragScrollPointer: { x: number; y: number } | null = null;
+  /** 跟手卡：DOM 元素，拖动中只改 transform，不进 SVG 场景。 */
+  private dragCardEl: HTMLDivElement | null = null;
+  /** 最近一次拖拽指针位置：外部重绘后用来把跟手卡补回原位。 */
+  private dragClient: { x: number; y: number } | null = null;
   private marqueeState:
     | { pointerId: number; startX: number; startY: number; currentX: number; currentY: number }
     | null = null;
@@ -312,8 +326,9 @@ export class NewMindView extends TextFileView {
     this.registerDomEvent(canvas, "pointercancel", () => {
       this.dragState = null;
       this.marqueeState = null;
-      this.dropHint = null;
-      this.hideDragGhost();
+      this.stopDragAutoscroll();
+      this.clearDragPreview();
+      this.hideDragCard();
       this.endPan();
       this.render();
     });
@@ -355,7 +370,7 @@ export class NewMindView extends TextFileView {
   }
 
   protected async onClose(): Promise<void> {
-    this.hideDragGhost();
+    this.hideDragCard();
     this.rootEl?.remove();
     this.rootEl = null;
     this.svgEl = null;
@@ -364,7 +379,7 @@ export class NewMindView extends TextFileView {
   }
 
   clear(): void {
-    this.hideDragGhost();
+    this.hideDragCard();
     this.store = null;
     this.layout = null;
     this.error = null;
@@ -634,26 +649,39 @@ export class NewMindView extends TextFileView {
       this.updateStatus();
       return;
     }
-    this.layout = layoutChart(store.getState().document, this.measureText);
+    // 拖动中整张图保持静止：场景永远画存储里的文档，不再跑"假设松手"的临时布局。
+    const document = store.getState().document;
+    this.layout = layoutChart(document, this.measureText);
     if (this.needsInitialFit && (this.canvasEl?.clientWidth ?? 0) > 0 && (this.canvasEl?.clientHeight ?? 0) > 0) {
       this.needsInitialFit = false;
       this.fitViewport();
     }
+    const activeDragIds = this.dragState?.moved ? this.dragIds : [];
+    const dragGhostIds =
+      this.dragState?.moved && this.dragBaseDocument
+        ? [...this.draggedSubtreeIds(this.dragIds, this.dragBaseDocument)]
+        : activeDragIds;
     const scene = buildScene(this.layout, {
       selectedId: this.selectedRelationshipId ? null : store.getState().selectedId,
       selectedIds: this.selectedRelationshipId ? [] : [...this.selectedIds],
       hoveredId: this.hoveredId,
       editingId: this.editingId,
-      dropHint: this.dropHint,
+      dropIndicator: this.dragIndicator,
       marquee: this.marqueeRect(),
       dimmedIds: this.findDimmedIds(),
       selectedRelationshipId: this.selectedRelationshipId,
-      draggedId: this.dragState?.moved ? this.dragState.id : null,
+      draggedIds: activeDragIds,
+      ghostIds: dragGhostIds,
     });
     for (const image of scene.images) {
       if (!/^https?:\/\//i.test(image.href)) image.href = this.resolveResource(image.href);
     }
     this.paint(scene);
+    // 文件被外部改动等场景会触发整体重绘；拖拽中重绘后把跟手卡补回来，避免卡片凭空消失。
+    if (this.dragState?.moved && this.dragIds.length > 0) {
+      if (!this.dragCardEl) this.showDragCard();
+      if (this.dragClient) this.updateDragCard(this.dragClient.x, this.dragClient.y);
+    }
     this.positionFormatBar();
     this.syncInspector();
     this.syncEditor();
@@ -745,7 +773,8 @@ export class NewMindView extends TextFileView {
     const result = store.execute(command);
     if (result.changed) {
       if (result.editNodeId) this.startEdit(result.editNodeId, result.editSelectAll === true);
-      else this.ensureVisible(store.getState().selectedId);
+      // 拖拽中（含刚按下的平移）不能顺手把画布滚到选中节点：否则实时预览会让地图在指针下跳动。
+      else if (!this.dragState && !this.panState) this.ensureVisible(store.getState().selectedId);
       this.render();
     }
     return result;
@@ -2023,6 +2052,18 @@ export class NewMindView extends TextFileView {
       }
     }
 
+    const plusTarget = target?.closest("[data-plus-id]");
+    if (plusTarget instanceof Element) {
+      const id = plusTarget.getAttribute("data-plus-id");
+      if (id) {
+        event.preventDefault();
+        const kind = plusTarget.getAttribute("data-plus-kind");
+        this.runCommand({ type: "select", id });
+        this.runCommand(kind === "child" ? { type: "add-child" } : { type: "add-sibling", position: "after" });
+        return;
+      }
+    }
+
     const handleTarget = target?.closest("[data-relationship-handle]");
     if (handleTarget instanceof Element) {
       const relationshipId = handleTarget.getAttribute("data-relationship-id");
@@ -2066,10 +2107,15 @@ export class NewMindView extends TextFileView {
           this.runCommand({ type: "select", id });
           return;
         }
-        this.selectedIds.clear();
-        this.runCommand({ type: "select", id });
         const canvas = this.canvasEl;
-        if (this.store && id === this.store.getState().document.root.id) {
+        const document = this.store?.getState().document;
+        // 按住已选中的组员 = 整组拖动；点其他主题 = 单选它。
+        const group =
+          document && this.selectedIds.has(id) && this.selectedIds.size > 1
+            ? this.orderedSubtreeIds(this.selectedIds, document)
+            : null;
+        if (!group) this.selectedIds.clear();
+        if (document && id === document.root.id) {
           // 中心主题不能改父子；按住它拖动时改为平移画布。
           if (canvas) {
             this.panState = {
@@ -2083,11 +2129,15 @@ export class NewMindView extends TextFileView {
             canvas.addClass("is-panning");
             canvas.style.cursor = "grabbing";
           }
+          this.runCommand({ type: "select", id });
           return;
         }
         const nodeRect = nodeTarget.getBoundingClientRect();
         this.dragGrabX = Math.max(0, Math.min(1, (event.clientX - nodeRect.left) / Math.max(1, nodeRect.width)));
         this.dragGrabY = Math.max(0, Math.min(1, (event.clientY - nodeRect.top) / Math.max(1, nodeRect.height)));
+        this.dragBaseLayout = this.layout;
+        this.dragBaseDocument = document ?? null;
+        this.dragIds = group ?? [id];
         this.dragState = {
           pointerId: event.pointerId,
           id,
@@ -2096,6 +2146,8 @@ export class NewMindView extends TextFileView {
           moved: false,
         };
         if (canvas) canvas.setPointerCapture(event.pointerId);
+        // 先登记拖拽态再选中：选中触发的 ensureVisible 不能在拖拽中把画布挪走。
+        this.runCommand({ type: "select", id });
       }
       return;
     }
@@ -2128,258 +2180,280 @@ export class NewMindView extends TextFileView {
     canvas.addClass("is-panning");
   }
 
-  private updateDropHint(clientX: number, clientY: number): void {
+  private updateDropTarget(clientX: number, clientY: number, force = false): void {
     const drag = this.dragState;
-    const layout = this.layout;
-    if (!drag || !layout) return;
-    const hint = this.dropHintAt(clientX, clientY, drag.id);
-    if (!hint) {
-      if (this.dropHint) {
-        this.dropHint = null;
-        this.render();
-      }
-      return;
-    }
-    if (
-      this.dropHint?.nodeId === hint.nodeId &&
-      this.dropHint.mode === hint.mode &&
-      this.dropHint.index === hint.index &&
-      this.dropHint.pointer &&
-      hint.pointer &&
-      Math.hypot(this.dropHint.pointer.x - hint.pointer.x, this.dropHint.pointer.y - hint.pointer.y) < 2
-    ) {
-      return;
-    }
-    this.dropHint = hint;
+    const base = this.dragBaseLayout;
+    const baseDocument = this.dragBaseDocument;
+    const point = this.pointAt(clientX, clientY);
+    if (!drag || !base || !baseDocument || !point) return;
+    const target = resolveDropTarget({
+      layout: base,
+      document: baseDocument,
+      point,
+      excludedIds: this.draggedSubtreeIds(this.dragIds, baseDocument),
+      structure: base.structure,
+      scale: this.viewport.scale,
+    });
+    const indicator = this.buildDragIndicator(base, baseDocument, target, point);
+    const changed = !force && this.dragIndicator && indicatorKey(this.dragIndicator) === indicatorKey(indicator);
+    this.dropTarget = target;
+    if (changed) return;
+    this.dragIndicator = indicator;
     this.render();
   }
 
-  private dropHintAt(
-    clientX: number,
-    clientY: number,
-    dragId: string,
-  ): { nodeId: string; mode: "child" | "before" | "after"; index?: number; pointer?: { x: number; y: number } } | null {
-    const layout = this.layout;
-    const store = this.store;
-    const point = this.pointAt(clientX, clientY);
-    if (!layout || !store || !point) return null;
-    const document = store.getState().document;
-    const dragged = findNode(document.root, dragId);
-    const excluded = new Set<string>();
-    if (dragged) {
-      const visit = (node: NewMindNode): void => {
-        excluded.add(node.id);
-        for (const child of node.children) visit(child);
-      };
-      visit(dragged);
-    }
-    const structure = activeStructure(document);
-    let best: {
-      nodeId: string;
-      mode: "child" | "before" | "after";
-      index?: number;
-      score: number;
-    } | null = null;
-
-    for (const node of layout.nodes) {
-      if (excluded.has(node.id)) continue;
-      const allChildren = node.childIds
-        .map((id) => layout.nodeById.get(id))
-        .filter((child): child is NonNullable<typeof child> => child !== undefined);
-      const children = allChildren.filter((child) => !excluded.has(child.id));
-      const hasChildren = children.length > 0;
-      const exact =
-        point.x >= node.x && point.x <= node.x + node.width &&
-        point.y >= node.y && point.y <= node.y + node.height;
-
-      let corridor = false;
-      if (structure === "logic-right" || structure === "mindmap") {
-        const right = hasChildren
-          ? Math.max(...children.map((child) => child.x + child.width))
-          : node.x + node.width + 120;
-        const top = Math.min(node.y, ...children.map((child) => child.y)) - 40;
-        const bottom = Math.max(node.y + node.height, ...children.map((child) => child.y + child.height)) + 40;
-        corridor =
-          point.x >= node.x + node.width - 12 &&
-          point.x <= right + 8 &&
-          point.y >= top &&
-          point.y <= bottom;
-      }
-      if (structure === "logic-left" || structure === "mindmap") {
-        const left = hasChildren
-          ? Math.min(...children.map((child) => child.x))
-          : node.x - 120;
-        const top = Math.min(node.y, ...children.map((child) => child.y)) - 40;
-        const bottom = Math.max(node.y + node.height, ...children.map((child) => child.y + child.height)) + 40;
-        corridor =
-          corridor ||
-          (point.x >= left - 8 &&
-            point.x <= node.x + 12 &&
-            point.y >= top &&
-            point.y <= bottom);
-      }
-      if (structure === "org-down") {
-        const bottom = hasChildren
-          ? Math.max(...children.map((child) => child.y + child.height))
-          : node.y + node.height + 120;
-        corridor =
-          point.x >= node.x - 24 &&
-          point.x <= node.x + node.width + 24 &&
-          point.y >= node.y + node.height - 12 &&
-          point.y <= bottom + 8;
-      }
-
-      const parent = findParent(document.root, node.id);
-      const nearSibling =
-        !exact &&
-        point.x >= node.x - 8 &&
-        point.x <= node.x + node.width + 8 &&
-        point.y >= node.y - 36 &&
-        point.y <= node.y + node.height + 36;
-      if (!exact && !corridor && !nearSibling) continue;
-
-      let mode: "child" | "before" | "after" = "child";
-      if (!corridor && exact && parent) {
-        // 以主题垂直中线为界：拖拽框越过一半就落到该主题的父级（同级之前），
-        // 没越过则成为该主题的子级。与 XMind 的父子判定一致。
-        mode = point.y < node.centerY ? "before" : "child";
-      }
-      if (!corridor && !exact && nearSibling) {
-        mode = point.y < node.centerY ? "before" : "after";
-      }
-      let index: number | undefined;
-      if (mode === "child") {
-        const axis = structure === "org-down" ? point.x : point.y;
-        index = allChildren.findIndex((child) =>
-          axis < (structure === "org-down" ? child.centerX : child.centerY),
-        );
-        if (index < 0) index = allChildren.length;
-      }
-      const distance = Math.hypot(point.x - node.centerX, point.y - node.centerY);
-      const score = (exact ? 0 : corridor ? 1 : 2) * 10000 + distance;
-      if (!best || score < best.score) best = { nodeId: node.id, mode, ...(index === undefined ? {} : { index }), score };
-    }
-    if (!best) return null;
-    if (best.mode !== "child" && best.nodeId === document.root.id) best.mode = "child";
-    return {
-      nodeId: best.nodeId,
-      mode: best.mode,
-      ...(best.index === undefined ? {} : { index: best.index }),
-      pointer: { x: point.x, y: point.y },
-    };
+  /** 跟手卡对应的"领头节点"矩形：多选时被按住的那个；用子树外框会让卡片和落点对不上。 */
+  private dragLeaderRect(layout: ChartLayout): DropRect | null {
+    const node = layout.nodeById.get(this.dragIds[0] ?? "");
+    if (!node) return null;
+    return { x: node.x, y: node.y, width: node.width, height: node.height };
   }
 
-  private showDragGhost(id: string, clientX: number, clientY: number): void {
-    const canvas = this.canvasEl;
-    const node = this.layout?.nodeById.get(id);
-    if (!canvas || !node) return;
-    if (this.dragGhostSettleTimer !== null) {
-      window.clearTimeout(this.dragGhostSettleTimer);
-      this.dragGhostSettleTimer = null;
-    }
-    const created = !this.dragGhostEl;
-    if (!this.dragGhostEl) {
-      this.dragGhostEl = canvas.createDiv({ cls: "newmind-drag-ghost" });
-      this.dragGhostEl.setAttribute("aria-hidden", "true");
-    }
-    const ghost = this.dragGhostEl;
-    const scale = this.viewport.scale;
-    ghost.setText(node.text || " ");
-    ghost.style.width = `${Math.max(72, node.width * scale)}px`;
-    ghost.style.height = `${Math.max(28, node.height * scale)}px`;
-    ghost.style.fontSize = `${Math.max(12, Math.min(24, node.fontSize * scale))}px`;
-    ghost.style.fontFamily = node.fontFamily;
-    ghost.style.fontWeight = String(node.fontWeight);
-    ghost.style.background = node.fill;
-    ghost.style.color = node.textColor;
-    ghost.style.borderRadius = node.depth === 0 ? "24px" : node.depth === 1 ? "18px" : "12px";
-    if (created) {
-      const rect = canvas.getBoundingClientRect();
-      this.dragGhostX = clientX - rect.left + (0.5 - this.dragGrabX) * ghost.offsetWidth;
-      this.dragGhostY = clientY - rect.top + (0.5 - this.dragGrabY) * ghost.offsetHeight;
-      this.dragGhostTargetX = this.dragGhostX;
-      this.dragGhostTargetY = this.dragGhostY;
-      ghost.style.left = `${this.dragGhostX}px`;
-      ghost.style.top = `${this.dragGhostY}px`;
-      ghost.style.opacity = "0";
-      // 强制一次布局，让 opacity/scale 过渡从初始状态开始；rAF 在后台窗口里可能被挂起。
-      ghost.getBoundingClientRect();
-      ghost.addClass("is-visible");
-      ghost.style.opacity = "";
-    }
-    this.moveDragGhost(clientX, clientY);
+  /** 把落点翻译成几何：被拖矩形 + 指针 + 假设槽位 → 胶囊/槽框/虚线框。 */
+  private buildDragIndicator(
+    layout: ChartLayout,
+    document: NewMindDocument,
+    target: DropTarget,
+    point: { x: number; y: number },
+  ): DropIndicator {
+    const index = this.dragBaseIndex ?? buildDocumentIndex(document);
+    this.dragBaseIndex = index;
+    const draggedRect = draggedBounds(layout, this.dragIds);
+    const leader = this.dragLeaderRect(layout);
+    return dropIndicator({
+      layout,
+      index,
+      target,
+      structure: layout.structure,
+      pointer: point,
+      draggedRect,
+      floatingSlot: leader ? floatingSlot(leader, point, this.dragGrabX, this.dragGrabY) : null,
+      childSlot: target.kind === "child" ? this.hypotheticalSlot(document, target) : null,
+      draggedIds: this.dragIds,
+    });
   }
 
-  private moveDragGhost(clientX: number, clientY: number): void {
+  /** 子级落点要"松手后会落在哪"：只跑一次临时布局，取被拖节点的矩形。 */
+  private hypotheticalSlot(document: NewMindDocument, target: DropTarget): DropRect | null {
+    const preview = buildDragPreview(document, this.dragIds, target);
+    const layout = layoutChart(preview, this.measureText);
+    return draggedBounds(layout, this.dragIds);
+  }
+
+  /** 拖到画布边缘 48px 内时按距离加速平移视口，和 XMind 一样能拖到屏幕外的远处节点。 */
+  private updateDragAutoscroll(clientX: number, clientY: number): void {
+    this.dragScrollPointer = { x: clientX, y: clientY };
     const canvas = this.canvasEl;
-    const ghost = this.dragGhostEl;
-    if (!canvas || !ghost) return;
+    if (!canvas || !this.dragState) return;
     const rect = canvas.getBoundingClientRect();
-    this.dragGhostTargetX = clientX - rect.left + (0.5 - this.dragGrabX) * ghost.offsetWidth;
-    this.dragGhostTargetY = clientY - rect.top + (0.5 - this.dragGrabY) * ghost.offsetHeight;
-    if (this.dragGhostFrame === 0) {
-      this.dragGhostFrame = window.requestAnimationFrame(() => this.tickDragGhost());
-    }
-  }
-
-  private tickDragGhost(): void {
-    const ghost = this.dragGhostEl;
-    if (!ghost) {
-      this.dragGhostFrame = 0;
+    if (rect.width === 0 || rect.height === 0) return;
+    const velocity = this.dragScrollVelocity(clientX, clientY, rect);
+    if (velocity.x === 0 && velocity.y === 0) {
+      this.stopDragAutoscroll();
       return;
     }
-    const dx = this.dragGhostTargetX - this.dragGhostX;
-    const dy = this.dragGhostTargetY - this.dragGhostY;
-    if (Math.hypot(dx, dy) < 0.35) {
-      this.dragGhostX = this.dragGhostTargetX;
-      this.dragGhostY = this.dragGhostTargetY;
-      ghost.style.left = `${this.dragGhostX}px`;
-      ghost.style.top = `${this.dragGhostY}px`;
-      this.dragGhostFrame = 0;
+    if (this.dragScrollFrame !== 0) return;
+    const step = (): void => {
+      this.dragScrollFrame = 0;
+      const pointer = this.dragScrollPointer;
+      const active = this.canvasEl;
+      if (!pointer || !active || !this.dragState) return;
+      const currentRect = active.getBoundingClientRect();
+      if (currentRect.width === 0 || currentRect.height === 0) return;
+      const next = this.dragScrollVelocity(pointer.x, pointer.y, currentRect);
+      if (next.x === 0 && next.y === 0) return;
+      // 边缘越靠边越快；视口反方向平移，内容朝指针方向滚动。
+      this.viewport = {
+        scale: this.viewport.scale,
+        x: this.viewport.x - next.x,
+        y: this.viewport.y - next.y,
+      };
+      // 视口变了只需要挪 <g>，不用重画整张图；落点若同时变化，updateDropTarget 才重画。
+      this.applyViewportTransform();
+      this.updateDropTarget(pointer.x, pointer.y);
+      this.dragScrollFrame = window.requestAnimationFrame(step);
+    };
+    this.dragScrollFrame = window.requestAnimationFrame(step);
+  }
+
+  private dragScrollVelocity(clientX: number, clientY: number, rect: DOMRect): { x: number; y: number } {
+    const edge = 48;
+    const max = 18;
+    const axis = (value: number, start: number, end: number): number => {
+      if (end - start <= 0) return 0;
+      const fromStart = value - start;
+      const fromEnd = end - value;
+      const nearest = Math.min(fromStart, fromEnd);
+      if (nearest >= edge) return 0;
+      const ratio = (edge - Math.max(0, nearest)) / edge;
+      return fromStart < fromEnd ? -ratio * max : ratio * max;
+    };
+    return { x: axis(clientX, rect.left, rect.right), y: axis(clientY, rect.top, rect.bottom) };
+  }
+
+  private stopDragAutoscroll(): void {
+    if (this.dragScrollFrame !== 0) window.cancelAnimationFrame(this.dragScrollFrame);
+    this.dragScrollFrame = 0;
+    this.dragScrollPointer = null;
+  }
+
+  private draggedSubtreeIds(ids: string[], document: NewMindDocument): Set<string> {
+    const excluded = new Set<string>();
+    const visit = (current: NewMindNode): void => {
+      excluded.add(current.id);
+      for (const child of current.children) visit(child);
+      if (current.callout) visit(current.callout);
+    };
+    for (const id of ids) {
+      const node = this.findNodeEverywhere(document, id);
+      if (node) visit(node);
+    }
+    return excluded;
+  }
+
+  /** 多选转成可拖动的一组：按文档顺序、祖先已选则整棵带走（后代不单独再移动一次）。 */
+  private orderedSubtreeIds(ids: Iterable<string>, document: NewMindDocument): string[] {
+    const chosen = new Set(ids);
+    const ordered: string[] = [];
+    const visit = (node: NewMindNode): void => {
+      if (chosen.has(node.id)) {
+        ordered.push(node.id);
+        return;
+      }
+      for (const child of node.children) visit(child);
+      if (node.callout) visit(node.callout);
+    };
+    visit(document.root);
+    for (const floating of activeSheet(document).floating ?? []) visit(floating);
+    return ordered;
+  }
+
+  private findNodeEverywhere(document: NewMindDocument, id: string): NewMindNode | null {
+    const inTree = findNode(document.root, id);
+    if (inTree) return inTree;
+    for (const floating of activeSheet(document).floating ?? []) {
+      const found = findNode(floating, id);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  private clearDragPreview(): void {
+    this.dropTarget = null;
+    this.dragIndicator = null;
+    this.dragBaseLayout = null;
+    this.dragBaseDocument = null;
+    this.dragBaseIndex = null;
+    this.dragIds = [];
+    this.dragClient = null;
+  }
+
+  /** Esc 或 pointercancel：放弃本次拖拽，画面回到拖拽前。 */
+  private cancelDrag(): void {
+    const drag = this.dragState;
+    if (!drag) return;
+    const canvas = this.canvasEl;
+    if (canvas?.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+    this.dragState = null;
+    this.stopDragAutoscroll();
+    this.clearDragPreview();
+    this.hideDragCard();
+    this.render();
+  }
+
+  private commitDrop(
+    ids: string[],
+    target: DropTarget,
+    released?: { point: { x: number; y: number }; rect: DropRect },
+  ): void {
+    const store = this.store;
+    const id = ids[0];
+    if (!store || !id) return;
+    const group = ids.length > 1;
+    if (target.kind === "floating") {
+      // 跟手卡把"抓取点"保持在指针下；松手落到浮动层时，浮动主题的左上角要和抓取点对齐。
+      const x = released ? released.point.x - this.dragGrabX * released.rect.width : target.x;
+      const y = released ? released.point.y - this.dragGrabY * released.rect.height : target.y;
+      if (group) this.runCommand({ type: "move-nodes-to-floating", ids, x, y });
+      else this.runCommand({ type: "move-node-to-floating", id, x, y });
       return;
     }
-    this.dragGhostX += dx * 0.38;
-    this.dragGhostY += dy * 0.38;
-    ghost.style.left = `${this.dragGhostX}px`;
-    ghost.style.top = `${this.dragGhostY}px`;
-    this.dragGhostFrame = window.requestAnimationFrame(() => this.tickDragGhost());
+    if (target.kind === "child") {
+      if (group) this.runCommand({ type: "move-nodes", ids, parentId: target.parentId, index: target.index });
+      else this.runCommand({ type: "move-node", id, parentId: target.parentId, index: target.index });
+      return;
+    }
+    const document = store.getState().document;
+    const anchor = this.findNodeEverywhere(document, target.anchorId);
+    const parent = anchor ? findParent(document.root, target.anchorId) : null;
+    if (!parent) return;
+    const index = target.side === "after" ? parent.index + 1 : parent.index;
+    if (group) this.runCommand({ type: "move-nodes", ids, parentId: parent.parent.id, index });
+    else this.runCommand({ type: "move-node", id, parentId: parent.parent.id, index });
+  }
+  /** 自动平移时只挪 <g>，避免每一帧都重画整张图。 */
+  private applyViewportTransform(): void {
+    const group = this.svgEl?.querySelector("g");
+    if (group) group.setAttribute("transform", `translate(${this.viewport.x} ${this.viewport.y}) scale(${this.viewport.scale})`);
+    if (this.zoomLabelEl) this.zoomLabelEl.textContent = `${Math.round(this.viewport.scale * 100)}%`;
   }
 
-  /** 松开鼠标时让幽灵卡片滑向落点并缩没，模拟 XMind 的落位动画。 */
-  private settleDragGhost(): void {
-    const ghost = this.dragGhostEl;
-    if (!ghost) return;
-    this.dragGhostEl = null;
-    if (this.dragGhostFrame !== 0) {
-      window.cancelAnimationFrame(this.dragGhostFrame);
-      this.dragGhostFrame = 0;
+  /** 跟手卡：DOM 元素，拖动中只改 transform，不进 SVG 场景。 */
+  private showDragCard(): void {
+    const canvas = this.canvasEl;
+    const layout = this.dragBaseLayout;
+    if (!canvas || !layout) return;
+    const node = layout.nodeById.get(this.dragIds[0] ?? "");
+    if (!node) return;
+    this.hideDragCard();
+    const card = document.createElement("div");
+    card.className = "newmind-drag-card";
+    const label = document.createElement("span");
+    label.className = "newmind-drag-card-label";
+    label.textContent = node.text || " ";
+    card.appendChild(label);
+    if (this.dragIds.length > 1) {
+      const count = document.createElement("span");
+      count.className = "newmind-drag-card-count";
+      count.textContent = `+${this.dragIds.length - 1}`;
+      card.appendChild(count);
     }
-    const target = this.dropHint ? this.layout?.nodeById.get(this.dropHint.nodeId) : null;
-    if (target) {
-      ghost.style.left = `${this.viewport.x + target.centerX * this.viewport.scale}px`;
-      ghost.style.top = `${this.viewport.y + target.centerY * this.viewport.scale}px`;
-    }
-    ghost.style.transition =
-      "left 170ms cubic-bezier(0.2, 0.8, 0.2, 1), top 170ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 150ms ease, transform 170ms cubic-bezier(0.2, 0.8, 0.2, 1)";
-    ghost.style.opacity = "0";
-    ghost.style.transform = "translate(-50%, -50%) scale(0.86)";
-    this.dragGhostSettleTimer = window.setTimeout(() => {
-      ghost.remove();
-      this.dragGhostSettleTimer = null;
-    }, 190);
+    canvas.appendChild(card);
+    this.dragCardEl = card;
+    this.styleDragCard(node);
   }
 
-  private hideDragGhost(): void {
-    if (this.dragGhostFrame !== 0) {
-      window.cancelAnimationFrame(this.dragGhostFrame);
-      this.dragGhostFrame = 0;
-    }
-    if (this.dragGhostSettleTimer !== null) {
-      window.clearTimeout(this.dragGhostSettleTimer);
-      this.dragGhostSettleTimer = null;
-    }
-    this.dragGhostEl?.remove();
-    this.dragGhostEl = null;
+  private styleDragCard(node: LayoutNode): void {
+    const card = this.dragCardEl;
+    if (!card) return;
+    const scale = this.viewport.scale;
+    card.style.width = `${node.width * scale}px`;
+    card.style.height = `${node.height * scale}px`;
+    card.style.borderRadius = `${16 * scale}px`;
+    card.style.fontSize = `${node.fontSize * scale}px`;
+    card.style.lineHeight = `${node.lineHeight * scale}px`;
+    card.style.fontWeight = String(node.fontWeight);
+    card.style.fontFamily = node.fontFamily;
+    card.style.background = node.fill;
+    card.style.color = node.textColor;
+  }
+
+  private updateDragCard(clientX: number, clientY: number): void {
+    const card = this.dragCardEl;
+    const layout = this.dragBaseLayout;
+    const canvas = this.canvasEl;
+    if (!card || !layout || !canvas) return;
+    const node = layout.nodeById.get(this.dragIds[0] ?? "");
+    if (!node) return;
+    const rect = canvas.getBoundingClientRect();
+    const left = clientX - rect.left - this.dragGrabX * node.width * this.viewport.scale;
+    const top = clientY - rect.top - this.dragGrabY * node.height * this.viewport.scale;
+    card.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
+  }
+
+  private hideDragCard(): void {
+    this.dragCardEl?.remove();
+    this.dragCardEl = null;
   }
 
   private onPointerMove(event: PointerEvent): void {
@@ -2408,9 +2482,11 @@ export class NewMindView extends TextFileView {
       if (!this.dragState.moved && Math.hypot(dx, dy) < 4) return;
       const firstMove = !this.dragState.moved;
       this.dragState.moved = true;
-      this.showDragGhost(this.dragState.id, event.clientX, event.clientY);
-      if (firstMove) this.render();
-      this.updateDropHint(event.clientX, event.clientY);
+      this.dragClient = { x: event.clientX, y: event.clientY };
+      if (firstMove) this.showDragCard();
+      this.updateDragCard(event.clientX, event.clientY);
+      this.updateDragAutoscroll(event.clientX, event.clientY);
+      this.updateDropTarget(event.clientX, event.clientY, firstMove);
       return;
     }
     if (this.marqueeState && event.pointerId === this.marqueeState.pointerId) {
@@ -2477,33 +2553,40 @@ export class NewMindView extends TextFileView {
     if (drag && event.pointerId === drag.pointerId) {
       const canvas = this.canvasEl;
       if (canvas?.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      const base = this.dragBaseLayout;
+      const baseDocument = this.dragBaseDocument;
+      const point = this.pointAt(event.clientX, event.clientY);
+      this.stopDragAutoscroll();
+      const ids = [...this.dragIds];
       this.dragState = null;
-      this.settleDragGhost();
-      const hint = this.dropHint;
-      this.dropHint = null;
-      let before: Map<string, DOMRect> | null = null;
-      if (drag.moved && hint) {
-        before = this.captureNodeRects();
-        if (hint.mode === "child") {
-          const parent = this.store ? findNode(this.store.getState().document.root, hint.nodeId) : null;
-          this.runCommand({
-            type: "move-node",
-            id: drag.id,
-            parentId: hint.nodeId,
-            index: hint.index ?? (parent?.children.length ?? 0),
-          });
-        } else {
-          const parent = this.store ? findParent(this.store.getState().document.root, hint.nodeId) : null;
-          if (parent) {
-            this.runCommand({
-              type: "move-node",
-              id: drag.id,
-              parentId: parent.parent.id,
-              index: hint.mode === "before" ? parent.index : parent.index + 1,
-            });
-          }
-        }
+      // 点一下组员不拖：按 XMind 的习惯把多选收成单选。
+      if (!drag.moved) {
+        this.selectedIds.clear();
+        this.runCommand({ type: "select", id: drag.id });
       }
+      let target: DropTarget | null = null;
+      let indicator: DropIndicator | null = null;
+      if (drag.moved && base && baseDocument && point) {
+        target = resolveDropTarget({
+          layout: base,
+          document: baseDocument,
+          point,
+          excludedIds: this.draggedSubtreeIds(ids, baseDocument),
+          structure: base.structure,
+          scale: this.viewport.scale,
+        });
+        indicator = this.buildDragIndicator(base, baseDocument, target, point);
+      }
+      this.hideDragCard();
+      // 无效落点（如浮动主题的同级/父级槽）不提交，预览与原位完全不动。
+      const dropped = drag.moved && target !== null && indicator !== null && indicator.kind !== "invalid";
+      let before: Map<string, DOMRect> | null = null;
+      if (dropped && target) {
+        before = this.captureNodeRects();
+        const rect = base ? this.dragLeaderRect(base) : null;
+        this.commitDrop(ids, target, rect && point ? { point, rect } : undefined);
+      }
+      this.clearDragPreview();
       this.render();
       if (before) this.animateMovedNodes(before);
       return;
@@ -2664,6 +2747,13 @@ export class NewMindView extends TextFileView {
     if (document.querySelector(".modal-container") !== null) return;
     const store = this.store;
     if (!store) return;
+
+    if (event.key === "Escape" && this.dragState?.moved) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.cancelDrag();
+      return;
+    }
 
     if (event.key === "Escape" && this.relationshipSourceId !== null) {
       event.preventDefault();
@@ -2856,4 +2946,3 @@ export class NewMindView extends TextFileView {
     return workspace.getActiveViewOfType(NewMindView) === this;
   }
 }
-

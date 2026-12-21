@@ -21,17 +21,22 @@ function setAttributes(target: Element, attributes: Record<string, string | numb
 function appendBadge(group: SVGGElement, badge: SceneBadge): void {
   const start = group.childElementCount;
   const isNote = badge.kind === "note";
+  const isPlus = badge.kind === "plus";
   const isCollapse = badge.kind === "collapse";
   const hit = element("circle");
   setAttributes(hit, { cx: badge.cx, cy: badge.cy, r: badge.r + 6, fill: "transparent" });
   if (isNote) hit.setAttribute("data-note-id", badge.id.split(":")[0] ?? "");
   if (isCollapse) hit.setAttribute("data-collapse-id", badge.id.split(":")[0] ?? "");
+  if (isPlus) {
+    hit.setAttribute("data-plus-id", badge.id.split(":")[0] ?? "");
+    hit.setAttribute("data-plus-kind", badge.id.endsWith(":plus-child") ? "child" : "sibling");
+  }
   if (badge.kind === "link" && badge.href) hit.setAttribute("data-link-url", badge.href);
   if (badge.kind === "attachment") hit.setAttribute("data-attachment-id", badge.id.split(":")[0] ?? "");
   if (badge.kind === "audio") hit.setAttribute("data-audio-id", badge.id.split(":")[0] ?? "");
   hit.setAttribute(
     "class",
-    isNote || isCollapse || badge.kind === "link" || badge.kind === "attachment" || badge.kind === "audio"
+    isNote || isCollapse || isPlus || badge.kind === "link" || badge.kind === "attachment" || badge.kind === "audio"
       ? "newmind-badge-hit"
       : "newmind-marker",
   );
@@ -73,7 +78,7 @@ function appendBadge(group: SVGGElement, badge: SceneBadge): void {
       y: badge.cy + 0.5,
       "text-anchor": "middle",
       "dominant-baseline": "central",
-      "font-size": badge.kind === "marker" ? 10 : 12,
+      "font-size": badge.kind === "marker" ? 10 : isPlus ? 15 : 12,
       "font-weight": 700,
       fill: badge.stroke ?? "#FFFFFF",
       "pointer-events": "none",
@@ -110,9 +115,13 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       stroke: path.stroke,
       "stroke-width": path.strokeWidth,
       "stroke-linecap": "butt",
+      ...(path.opacity === undefined ? {} : { opacity: path.opacity }),
     });
     if (path.dash) element_.setAttribute("stroke-dasharray", path.dash.join(" "));
-    if (path.id.endsWith(":drop-line")) element_.setAttribute("class", "newmind-drop-line");
+    if (path.id.endsWith(":drop-line") || path.id === "drop-stub") {
+      element_.setAttribute("class", "newmind-drop-line");
+      element_.setAttribute("stroke-linecap", "round");
+    }
     if (path.id.startsWith("relationship:") && !path.id.endsWith(":halo")) {
       const relationshipId = path.id.slice("relationship:".length).replace(/:(hit|text)$/, "");
       element_.setAttribute("data-relationship-id", relationshipId);
@@ -138,6 +147,8 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
     if (box.isNode) {
       rect.setAttribute("data-node-id", box.id.slice(0, -":box".length));
       rect.setAttribute("class", "newmind-node");
+    } else if (box.id === "drop-bar") {
+      rect.setAttribute("class", "newmind-drop-pill");
     }
     group.appendChild(rect);
   }
@@ -173,6 +184,10 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
     });
     if (outline.dash) rect.setAttribute("stroke-dasharray", outline.dash.join(" "));
     if (outline.id.endsWith(":drop")) rect.setAttribute("class", "newmind-drop-target");
+    if (outline.id.endsWith(":drop-slot")) rect.setAttribute("class", "newmind-drop-slot");
+    if (outline.id.startsWith("drop-frame")) {
+      rect.setAttribute("class", `newmind-drop-frame newmind-${outline.id}`);
+    }
     group.appendChild(rect);
   }
 

@@ -11,6 +11,7 @@
     "test:watch": "vitest",
     "smoke": "npm run build && node tools/smoke-bundle.mjs",
     "preview": "node tools/preview-build.mjs && node tools/screenshot-preview.mjs",
+    "preview:drag": "node tools/drag-preview.mjs",
     "install:plugin": "node tools/install-plugin.mjs"
   },
   "keywords": [

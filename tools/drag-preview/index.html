@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <title>NewMind 拖拽视觉</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 1200px;
+        height: 700px;
+        overflow: hidden;
+        background: #f7f7f5;
+        font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+      }
+      body {
+        position: relative;
+      }
+      .newmind-drag-card {
+        position: absolute;
+        z-index: 4;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        padding: 0 14px;
+        border: none;
+        box-shadow: none;
+        opacity: 0.7;
+        overflow: visible;
+        pointer-events: none;
+      }
+      .newmind-drag-card-label {
+        display: block;
+        width: 100%;
+        overflow: hidden;
+        text-align: center;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .newmind-drag-card-count {
+        position: absolute;
+        right: -8px;
+        top: -8px;
+        min-width: 20px;
+        height: 20px;
+        padding: 0 5px;
+        border-radius: 10px;
+        background: #2ebdff;
+        color: #fff;
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg"></svg>
+    <script src="./bundle.js"></script>
+  </body>
+</html>

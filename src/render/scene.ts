@@ -1,5 +1,7 @@
 import type { ChartLayout, LayoutNode } from "../layout/layout-chart";
-import { CANVAS_COLOR } from "../layout/layout-chart";
+import { CANVAS_COLOR, FONT_FAMILY } from "../layout/layout-chart";
+import type { DropTarget } from "../layout/drop-target";
+import { DROP_BLUE, DROP_RED, type DropIndicator } from "../layout/drop-geometry";
 import { markerById } from "../model/markers";
 import type { Relationship } from "../model/document";
 import { spansForLine, type SpanRun } from "../model/rich-text";
@@ -50,6 +52,7 @@ export type ScenePath = {
   stroke: string;
   strokeWidth: number;
   dash?: number[];
+  opacity?: number;
 };
 
 export type SceneImage = {
@@ -72,7 +75,7 @@ export type SceneHandle = {
 
 export type SceneBadge = {
   id: string;
-  kind: "note" | "collapse" | "marker" | "todo" | "link" | "attachment" | "audio" | "drop";
+  kind: "note" | "collapse" | "marker" | "todo" | "link" | "attachment" | "audio" | "drop" | "plus";
   cx: number;
   cy: number;
   r: number;
@@ -114,14 +117,22 @@ export type SceneOptions = {
   selectedIds?: string[];
   hoveredId?: string | null;
   editingId?: string | null;
-  dropHint?: SceneDropHint | null;
+  dropIndicator?: DropIndicator | null;
   marquee?: SceneMarquee | null;
   dimmedIds?: string[] | undefined;
   selectedRelationshipId?: string | null;
-  draggedId?: string | null;
+  /** 跟手卡的根节点：保留蓝色原位轮廓与加号。 */
+  draggedIds?: string[];
+  /** 原位整个拖动子树的淡影；不传时退回 draggedIds，兼容只画根节点的调用方。 */
+  ghostIds?: string[];
 };
 
 const SELECTION_OFFSET = 4;
+/** XMind 拖中把原件整层降到 30%：底板、文字和连线都保留原色，一起透出画布。 */
+const GHOST_OPACITY = 0.3;
+/** 实测 XMind 加号直径约 20world、中心距主题边 14world，纯色不带白圈。 */
+const PLUS_BLUE = "#479EED";
+const PLUS_OFFSET = 14;
 
 function noteBadge(node: LayoutNode): SceneBadge {
   return {
@@ -465,6 +476,8 @@ function calloutScene(node: LayoutNode): { paths: ScenePath[]; boxes: SceneBox[]
 }
 
 export function buildScene(layout: ChartLayout, options: SceneOptions): ChartScene {
+  const draggedRoots = new Set(options.draggedIds ?? []);
+  const ghostIds = new Set(options.ghostIds ?? options.draggedIds ?? []);
   const scene: ChartScene = {
     background: layout.background,
     paths: layout.edges.map((edge) => ({
@@ -472,6 +485,9 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
       d: edge.path,
       stroke: edge.color,
       strokeWidth: layout.lineWidth,
+      ...(ghostIds.has(edge.parentId) || (edge.childId !== null && ghostIds.has(edge.childId))
+        ? { opacity: GHOST_OPACITY }
+        : {}),
     })),
     boxes: [],
     outlines: [],
@@ -489,7 +505,7 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
   scene.outlines.push(...boundaryScene(layout));
 
   for (const node of layout.nodes) {
-    const dragged = node.id === options.draggedId;
+    const dragged = draggedRoots.has(node.id);
     scene.boxes.push({
       id: `${node.id}:box`,
       x: node.x,
@@ -499,10 +515,24 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
       rx: 16,
       fill: node.fill,
       isNode: true,
-      ...(dragged ? { opacity: 0.18 } : {}),
     });
 
-    if (node.id === options.selectedId || options.selectedIds?.includes(node.id)) {
+    if (dragged) {
+      scene.outlines.push({
+        id: `${node.id}:drop-slot`,
+        x: node.x - 2,
+        y: node.y - 2,
+        width: node.width + 4,
+        height: node.height + 4,
+        rx: 18,
+        stroke: DROP_BLUE,
+        strokeWidth: 2,
+        opacity: 1,
+      });
+    }
+
+    // 原位置换成了整棵子树的淡影，不能再叠着普通选择白框；蓝框只标记被抓住的根。
+    if (!ghostIds.has(node.id) && (node.id === options.selectedId || options.selectedIds?.includes(node.id))) {
       scene.outlines.push({
         id: `${node.id}:selection`,
         x: node.x - SELECTION_OFFSET,
@@ -518,7 +548,7 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
 
     if (node.id !== editingId) {
       const lines = textLines(node);
-      scene.texts.push(...(dragged ? lines.map((line) => ({ ...line, opacity: 0.18 })) : lines));
+      scene.texts.push(...lines);
     }
     if (node.equation !== undefined && node.equationY !== undefined) {
       scene.texts.push({
@@ -563,156 +593,25 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
     scene.texts.push(...callout.texts);
   }
 
-  if (options.draggedId) {
-    const source = layout.nodeById.get(options.draggedId);
-    if (source) {
-      scene.outlines.push({
-        id: `${source.id}:drag-source`,
-        x: source.x - 6,
-        y: source.y - 6,
-        width: source.width + 12,
-        height: source.height + 12,
-        rx: 20,
-        stroke: "rgba(47, 128, 237, 0.62)",
-        strokeWidth: 2,
-        opacity: 0.95,
-        fill: "rgba(47, 128, 237, 0.07)",
-        dash: [8, 6],
-      });
+  applyGhostOpacity(scene, ghostIds);
+  // 拖中源主题仍在原位亮着蓝色轮廓，并保留右边的"加子级"和下方的"加同级"两个按钮。
+  for (const id of draggedRoots) {
+    const node = layout.nodeById.get(id);
+    if (node) {
+      scene.badges.push(plusBadge(node, "child"));
+      scene.badges.push(plusBadge(node, "sibling"));
     }
   }
 
-  if (options.dropHint) {
-    const target = layout.nodeById.get(options.dropHint.nodeId);
-    const parent =
-      options.dropHint.mode === "child"
-        ? target
-        : layout.nodes.find((node) => node.childIds.includes(options.dropHint!.nodeId));
-    if (target && parent) {
-      const dragged = options.draggedId ? layout.nodeById.get(options.draggedId) : null;
-      const allChildren = parent.childIds
-        .map((id) => layout.nodeById.get(id))
-        .filter((node): node is LayoutNode => node !== undefined);
-      const draggedIndex = allChildren.findIndex((node) => node.id === options.draggedId);
-      const rawIndex = options.dropHint.index ?? allChildren.length;
-      const index = draggedIndex >= 0 && rawIndex > draggedIndex ? rawIndex - 1 : rawIndex;
-      const children = allChildren.filter((node) => node.id !== options.draggedId);
-      const firstChild = children[0];
-      const direction: "right" | "left" | "down" =
-        options.dropHint.mode === "child"
-          ? firstChild
-            ? firstChild.x > parent.x + parent.width - 1
-              ? "right"
-              : firstChild.x + firstChild.width < parent.x + 1
-                ? "left"
-                : "down"
-            : parent.width >= parent.height
-              ? "right"
-              : "down"
-          : target.x >= parent.x + parent.width - 1
-            ? "right"
-            : target.x + target.width <= parent.x + 1
-              ? "left"
-              : "down";
+  const indicator = options.dropIndicator;
+  if (indicator) applyDropIndicator(scene, indicator);
 
-      scene.outlines.push({
-        id: `${parent.id}:drop`,
-        x: parent.x - 6,
-        y: parent.y - 6,
-        width: parent.width + 12,
-        height: parent.height + 12,
-        rx: 20,
-        stroke: "#2F80ED",
-        strokeWidth: 3,
-        opacity: 0.98,
-        fill: "rgba(47, 128, 237, 0.12)",
-      });
-
-      const width = Math.max(120, Math.min(220, dragged?.width ?? 156));
-      const height = Math.max(44, Math.min(84, dragged?.height ?? 64));
-      const corridor =
-        direction === "right"
-          ? target.x - (parent.x + parent.width) - 32
-          : direction === "left"
-            ? parent.x - (target.x + target.width) - 32
-            : Number.POSITIVE_INFINITY;
-      const previewWidth = Math.min(width, Math.max(96, corridor));
-      let y: number;
-      if (options.dropHint.mode === "before") {
-        y = target.y - height - 8;
-      } else if (options.dropHint.mode === "after") {
-        y = target.y + target.height + 8;
-      } else if (children.length === 0) {
-        y = direction === "down" ? parent.y + parent.height + 52 : parent.centerY - height / 2;
-      } else if (index <= 0) {
-        y = firstChild!.y - height - 16;
-      } else if (index >= children.length) {
-        const last = children[children.length - 1]!;
-        y = last.y + last.height + 20;
-      } else {
-        const previous = children[index - 1]!;
-        const next = children[index]!;
-        y = (previous.y + previous.height + next.y) / 2 - height / 2;
-      }
-
-      let x: number;
-      if (direction === "right") {
-        x = parent.x + parent.width + Math.max(16, (target.x - parent.x - parent.width - previewWidth) / 2);
-        x = Math.max(parent.x + parent.width + 16, Math.min(x, target.x - previewWidth - 12));
-      } else if (direction === "left") {
-        const targetRight = target.x + target.width;
-        x = targetRight + Math.max(16, (parent.x - targetRight - previewWidth) / 2);
-        x = Math.min(parent.x - previewWidth - 16, Math.max(x, targetRight + 12));
-      } else {
-        x = parent.centerX - previewWidth / 2;
-      }
-
-      if (options.dropHint.pointer && options.dropHint.mode === "child") {
-        if (direction === "down") {
-          const pointerX = options.dropHint.pointer.x - previewWidth / 2;
-          x = Math.max(parent.x, Math.min(parent.x + parent.width - previewWidth, pointerX));
-        } else {
-          const pointerY = options.dropHint.pointer.y - height / 2;
-          y = Math.max(parent.y, Math.min(parent.y + parent.height - height, pointerY));
-        }
-      }
-
-      const startX = direction === "right" ? parent.x + parent.width : direction === "left" ? parent.x : parent.centerX;
-      const startY = direction === "down" ? parent.y + parent.height : parent.centerY;
-      const endX = direction === "down" ? x + previewWidth / 2 : direction === "right" ? x : x + previewWidth;
-      const endY = direction === "down" ? y : y + height / 2;
-
-      scene.paths.push({
-        id: `${parent.id}:drop-leader`,
-        d:
-          direction === "down"
-            ? `M ${startX} ${startY} C ${startX} ${startY + 26}, ${endX} ${endY - 26}, ${endX} ${endY}`
-            : `M ${startX} ${startY} C ${startX + (direction === "right" ? 26 : -26)} ${startY}, ${endX + (direction === "right" ? -26 : 26)} ${endY}, ${endX} ${endY}`,
-        stroke: "#2F80ED",
-        strokeWidth: 3,
-      });
-      scene.boxes.push({
-        id: `${parent.id}:drop-placeholder`,
-        x,
-        y,
-        width: previewWidth,
-        height,
-        rx: 14,
-        fill: "#2F80ED",
-      });
-      scene.texts.push({
-        id: `${parent.id}:drop-placeholder-text`,
-        x: x + previewWidth / 2,
-        y: y + height / 2,
-        text: (dragged?.text ?? "拖拽主题")
-          .split("\n")[0]!
-          .slice(0, Math.max(2, Math.floor(previewWidth / 13))),
-        fontSize: Math.min(16, Math.max(11, (dragged?.fontSize ?? 16) * 0.8)),
-        fontWeight: 600,
-        fontFamily: "system-ui, sans-serif",
-        fill: "#FFFFFF",
-        anchor: "middle",
-      });
+  // 悬停主题时给出加子级/加同级的青色加号，和 XMind 的悬停反馈一致。
+  if (hoveredId && !editingId && !indicator && !options.draggedIds?.length) {
+    const hovered = layout.nodeById.get(hoveredId);
+    if (hovered) {
+      scene.badges.push(plusBadge(hovered, "child"));
+      scene.badges.push(plusBadge(hovered, "sibling"));
     }
   }
   if (options.marquee) {
@@ -744,4 +643,86 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
   }
 
   return scene;
+}
+/** 原位淡影覆盖整棵子树（底板、文字、标记、图片、连线和附加件），新画的落点提示不在其中。 */
+function applyGhostOpacity(scene: ChartScene, ghostIds: ReadonlySet<string>): void {
+  if (ghostIds.size === 0) return;
+  const belongsToGhost = (id: string): boolean => {
+    const separator = id.indexOf(":");
+    return ghostIds.has(separator >= 0 ? id.slice(0, separator) : id);
+  };
+  for (const box of scene.boxes) if (belongsToGhost(box.id)) box.opacity = GHOST_OPACITY;
+  for (const text of scene.texts) if (belongsToGhost(text.id)) text.opacity = GHOST_OPACITY;
+  for (const badge of scene.badges) if (belongsToGhost(badge.id)) badge.opacity = GHOST_OPACITY;
+  for (const image of scene.images) if (belongsToGhost(image.id)) image.opacity = GHOST_OPACITY;
+  for (const path of scene.paths) {
+    if (belongsToGhost(path.id) && !path.id.startsWith("relationship:")) path.opacity = GHOST_OPACITY;
+  }
+}
+
+function applyDropIndicator(scene: ChartScene, indicator: DropIndicator): void {
+  switch (indicator.kind) {
+    case "sibling": {
+      scene.boxes.push({ id: "drop-bar", ...indicator.bar, fill: DROP_BLUE });
+      if (indicator.stub) {
+        scene.paths.push({
+          id: "drop-stub",
+          d: indicator.stub.d,
+          stroke: DROP_BLUE,
+          strokeWidth: 2,
+        });
+      }
+      return;
+    }
+    case "child": {
+      // 与 XMind 一样只落下一枚明亮蓝色胶囊和父主题接过来的短连线；目标主题本体只做原位淡影。
+      scene.boxes.push({ id: "drop-bar", ...indicator.bar, fill: DROP_BLUE });
+      if (indicator.stub) {
+        scene.paths.push({
+          id: "drop-stub",
+          d: indicator.stub.d,
+          stroke: DROP_BLUE,
+          strokeWidth: 2,
+        });
+      }
+      return;
+    }
+    case "floating": {
+      // XMind 的空白落点没有虚线框或文字提示：跟手卡本身即是反馈，松手后才在原位布置主题。
+      return;
+    }
+    case "invalid": {
+      const slot = indicator.slot;
+      if (!slot) return;
+      scene.outlines.push({
+        id: "drop-frame-invalid",
+        x: slot.x,
+        y: slot.y,
+        width: slot.width,
+        height: slot.height,
+        rx: 16,
+        stroke: DROP_RED,
+        strokeWidth: 2,
+        opacity: 0.95,
+        dash: [8, 6],
+        fill: "rgba(229, 72, 77, 0.06)",
+      });
+      return;
+    }
+  }
+}
+
+function plusBadge(node: LayoutNode, kind: "child" | "sibling"): SceneBadge {
+  const cx = kind === "child" ? node.x + node.width + PLUS_OFFSET : node.centerX;
+  const cy = kind === "child" ? node.centerY : node.y + node.height + PLUS_OFFSET;
+  return {
+    id: `${node.id}:plus-${kind}`,
+    kind: "plus",
+    cx,
+    cy,
+    r: 10,
+    fill: PLUS_BLUE,
+    stroke: null,
+    label: "+",
+  };
 }

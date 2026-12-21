@@ -53,6 +53,9 @@ export type ChartCommand =
   | { type: "toggle-collapse-many"; ids: string[]; collapsed?: boolean }
   | { type: "set-style-many"; ids: string[]; style?: TopicStyle }
   | { type: "move-node"; id: string; parentId: string; index: number }
+  | { type: "move-nodes"; ids: string[]; parentId: string; index: number }
+  | { type: "move-node-to-floating"; id: string; x: number; y: number }
+  | { type: "move-nodes-to-floating"; ids: string[]; x: number; y: number }
   | { type: "paste-subtrees"; parentId: string; nodes: NewMindNode[] }
   | { type: "replace-text"; query: string; replacement: string }
   | { type: "insert-parent" }
@@ -444,19 +447,133 @@ export class ChartStore {
         return dirty ? mutation(document, state.selectedId) : unchanged();
       }
       case "move-node": {
-        const source = findLocation(document.root, command.id);
-        const targetParent = findLocation(document.root, command.parentId)?.node;
-        if (!source?.parent || !targetParent) return unchanged();
-        if (this.nodeContains(source.node, command.parentId)) return unchanged();
-        const oldParent = source.parent;
-        const oldIndex = source.index;
-        const [moved] = oldParent.children.splice(oldIndex, 1);
+        // 源可以是树里的主题，也可以是浮动主题（拖回树里）；目标父级必须是树里的主题。
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const treeSource = findLocation(withSheets.root, command.id);
+        const floatingIndex = treeSource
+          ? -1
+          : (sheet.floating ?? []).findIndex((node) => node.id === command.id);
+        const targetParent = findLocation(withSheets.root, command.parentId)?.node;
+        if (!targetParent) return unchanged();
+        if (treeSource && this.nodeContains(treeSource.node, command.parentId)) return unchanged();
+
+        let moved: NewMindNode | undefined;
+        let oldParent: NewMindNode | null = null;
+        let oldIndex = -1;
+        if (treeSource?.parent) {
+          oldParent = treeSource.parent;
+          oldIndex = treeSource.index;
+          [moved] = oldParent.children.splice(oldIndex, 1);
+        } else if (floatingIndex >= 0 && sheet.floating) {
+          [moved] = sheet.floating.splice(floatingIndex, 1);
+          if (sheet.floating.length === 0) delete sheet.floating;
+        }
         if (!moved) return unchanged();
+
+        delete moved.position;
         let index = Math.max(0, Math.min(command.index, targetParent.children.length));
         if (oldParent === targetParent && oldIndex < index) index -= 1;
         targetParent.children.splice(index, 0, moved);
         delete targetParent.collapsed;
-        return mutation(document, moved.id);
+        return mutation(withSheets, moved.id);
+      }
+      case "move-nodes": {
+        // 整组拖动：一次命令、一条撤销记录；组内相对顺序原样保留，落在 index 指向的槽位。
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const targetParent = findLocation(withSheets.root, command.parentId)?.node;
+        if (!targetParent) return unchanged();
+        const ids = [...new Set(command.ids)];
+        if (ids.length === 0) return unchanged();
+        for (const id of ids) {
+          if (id === withSheets.root.id) return unchanged();
+          const origin = findLocation(withSheets.root, id)?.node;
+          if (origin && this.nodeContains(origin, command.parentId)) return unchanged();
+        }
+
+        const detached: NewMindNode[] = [];
+        let removedBefore = 0;
+        for (const id of ids) {
+          const located = findLocation(withSheets.root, id);
+          if (located?.parent) {
+            const [node] = located.parent.children.splice(located.index, 1);
+            if (!node) continue;
+            // 目标父级里排在插入点之前的组员被摘走后，插入点要相应前移。
+            if (located.parent === targetParent && located.index < command.index) removedBefore += 1;
+            delete node.position;
+            detached.push(node);
+            continue;
+          }
+          const list = sheet.floating ?? [];
+          const floatingIndex = list.findIndex((node) => node.id === id);
+          if (floatingIndex < 0) continue;
+          const [node] = list.splice(floatingIndex, 1);
+          if (node) {
+            delete node.position;
+            detached.push(node);
+          }
+          if (sheet.floating && sheet.floating.length === 0) delete sheet.floating;
+        }
+        if (detached.length === 0) return unchanged();
+
+        const index = Math.max(0, Math.min(command.index - removedBefore, targetParent.children.length));
+        targetParent.children.splice(index, 0, ...detached);
+        delete targetParent.collapsed;
+        return mutation(withSheets, detached[0]!.id);
+      }
+      case "move-node-to-floating": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const treeSource = findLocation(withSheets.root, command.id);
+        if (treeSource && treeSource.parent === null) return unchanged();
+
+        let moved: NewMindNode | undefined;
+        if (treeSource?.parent) {
+          [moved] = treeSource.parent.children.splice(treeSource.index, 1);
+        } else {
+          const list = sheet.floating ?? [];
+          const index = list.findIndex((node) => node.id === command.id);
+          if (index < 0) return unchanged();
+          moved = list.splice(index, 1)[0];
+        }
+        if (!moved) return unchanged();
+        moved.position = { x: command.x, y: command.y };
+        sheet.floating = [...(sheet.floating ?? []), moved];
+        return mutation(withSheets, moved.id);
+      }
+      case "move-nodes-to-floating": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const ids = [...new Set(command.ids)];
+        const moved: NewMindNode[] = [];
+        for (const id of ids) {
+          const located = findLocation(withSheets.root, id);
+          if (located) {
+            if (located.parent === null) return unchanged();
+            const [node] = located.parent.children.splice(located.index, 1);
+            if (node) {
+              delete node.position;
+              moved.push(node);
+            }
+            continue;
+          }
+          const list = sheet.floating ?? [];
+          const floatingIndex = list.findIndex((node) => node.id === id);
+          if (floatingIndex < 0) continue;
+          const [node] = list.splice(floatingIndex, 1);
+          if (node) moved.push(node);
+          if (sheet.floating && sheet.floating.length === 0) delete sheet.floating;
+        }
+        if (moved.length === 0) return unchanged();
+        sheet.floating = [
+          ...(sheet.floating ?? []),
+          ...moved.map((node, offset) => ({
+            ...node,
+            position: { x: command.x + offset * 26, y: command.y + offset * 26 },
+          })),
+        ];
+        return mutation(withSheets, moved[0]!.id);
       }
       case "paste-subtrees": {
         const parent = findLocation(document.root, command.parentId)?.node;

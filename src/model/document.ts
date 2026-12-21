@@ -736,7 +736,11 @@ function readNode(candidate: unknown, path: string, context: NodeContext): NewMi
   }
 
   const node: NewMindNode = { id, text, children: [] };
-  node.children = record.children.map((child, index) => readNode(child, `${path}.children[${index}]`, context));
+  // position 只允许出现在浮动子树的根节点上，后代按普通主题解析。
+  const childContext = { ...context, floatingRoot: false };
+  node.children = record.children.map((child, index) =>
+    readNode(child, `${path}.children[${index}]`, childContext),
+  );
 
   if ("summaries" in record) {
     if (!Array.isArray(record.summaries)) {
@@ -748,7 +752,7 @@ function readNode(candidate: unknown, path: string, context: NodeContext): NewMi
     if (summaries.length > 0) node.summaries = summaries;
   }
   if ("callout" in record) {
-    const callout = readNode(record.callout, `${path}.callout`, context);
+    const callout = readNode(record.callout, `${path}.callout`, childContext);
     if (callout.children.length > 0) {
       throw new NewMindFormatError("标注不能包含子主题", "INVALID_SCHEMA", `${path}.callout.children`);
     }
