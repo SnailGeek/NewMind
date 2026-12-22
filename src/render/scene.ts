@@ -4,6 +4,7 @@ import type { DropTarget } from "../layout/drop-target";
 import { DROP_BLUE, DROP_RED, type DropIndicator } from "../layout/drop-geometry";
 import { markerById } from "../model/markers";
 import type { Relationship } from "../model/document";
+import type { TopicShape } from "../model/topic-style";
 import { spansForLine, type SpanRun } from "../model/rich-text";
 
 export type SceneBox = {
@@ -16,6 +17,9 @@ export type SceneBox = {
   fill: string;
   isNode?: boolean;
   opacity?: number;
+  shape?: TopicShape;
+  stroke?: string;
+  strokeWidth?: number;
 };
 
 export type SceneOutline = {
@@ -30,6 +34,7 @@ export type SceneOutline = {
   opacity: number;
   dash?: number[];
   fill?: string;
+  shape?: TopicShape;
 };
 
 export type SceneText = {
@@ -41,7 +46,7 @@ export type SceneText = {
   fontWeight: number;
   fontFamily: string;
   fill: string;
-  anchor: "middle";
+  anchor: "start" | "middle" | "end";
   runs?: SpanRun[];
   opacity?: number;
 };
@@ -200,16 +205,24 @@ function textLines(node: LayoutNode): SceneText[] {
   return lines.map((text, index) => {
     const prefix = index === 0 ? (node.numberingPrefix ?? "") : "";
     const runs = spansForLine(node.spans, node.text, index);
+    const anchor =
+      node.align === "left" ? ("start" as const) : node.align === "right" ? ("end" as const) : ("middle" as const);
+    const x =
+      node.align === "left"
+        ? node.x + node.paddingLeft
+        : node.align === "right"
+          ? node.x + node.width - node.paddingRight
+          : node.centerX;
     return {
       id: `${node.id}:line:${index}`,
-      x: node.centerX,
+      x,
       y: firstCenter + index * node.lineHeight,
       text: `${prefix}${text}`,
       fontSize: node.fontSize,
       fontWeight: node.fontWeight,
       fontFamily: node.fontFamily,
       fill: node.textColor,
-      anchor: "middle" as const,
+      anchor,
       runs:
         prefix === ""
           ? runs
@@ -512,9 +525,11 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
       y: node.y,
       width: node.width,
       height: node.height,
-      rx: 16,
+      rx: node.shape === "rounded" ? 16 : 0,
       fill: node.fill,
       isNode: true,
+      shape: node.shape,
+      ...(node.borderEnabled ? { stroke: node.borderColor, strokeWidth: node.borderWidth } : {}),
     });
 
     if (dragged) {
@@ -524,7 +539,8 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
         y: node.y - 2,
         width: node.width + 4,
         height: node.height + 4,
-        rx: 18,
+        rx: node.shape === "rounded" ? 18 : 0,
+        shape: node.shape,
         stroke: DROP_BLUE,
         strokeWidth: 2,
         opacity: 1,
@@ -539,7 +555,8 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
         y: node.y - SELECTION_OFFSET,
         width: node.width + SELECTION_OFFSET * 2,
         height: node.height + SELECTION_OFFSET * 2,
-        rx: 16 + SELECTION_OFFSET,
+        rx: node.shape === "rounded" ? 16 + SELECTION_OFFSET : 0,
+        shape: node.shape,
         stroke: "#FFFFFF",
         strokeWidth: 2,
         opacity: 0.9,

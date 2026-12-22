@@ -172,6 +172,14 @@ const app = {
 };
 
 const plugin = new PluginClass(app, { id: "newmind" });
+// Obsidian 插件入口在 onload 中监听文件列表点击；冒烟脚本不加载视图，只需要最小 document。
+globalThis.document ??= {
+  addEventListener() {},
+  removeEventListener() {},
+  querySelector() {
+    return null;
+  },
+};
 await plugin.onload();
 plugin.onunload();
 

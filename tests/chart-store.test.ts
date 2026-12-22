@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ChartStore } from "../src/model/chart-store";
 import { createDocument, createNode, type NewMindDocument } from "../src/model/document";
+import { serializeNewMindMarkdown } from "../src/model/file-format";
 
 function idSequence() {
   let index = 0;
@@ -468,5 +469,123 @@ describe("ChartStore", () => {
     store.execute({ type: "set-text", id: "first", text: "一" });
     store.execute({ type: "reorder", direction: -1 });
     expect(store.canUndo).toBe(false);
+  });
+
+  it("drops a summary when its last covered child moves out and restores it on undo", () => {
+    const root = createNode("中心", "root");
+    const source = createNode("源", "source");
+    source.children.push(createNode("唯一子主题", "only-child"));
+    source.summaries = [{ id: "sum-only", text: "唯一子主题概要", startIndex: 0, endIndex: 0 }];
+    const target = createNode("目标", "target");
+    root.children.push(source, target);
+    const store = new ChartStore({ version: 2, root }, idSequence());
+
+    store.execute({ type: "move-node", id: "only-child", parentId: "target", index: 0 });
+    const moved = store.getState().document;
+    expect(moved.root.children[0]!.summaries).toBeUndefined();
+    expect(moved.root.children[1]!.children.map((child) => child.id)).toEqual(["only-child"]);
+    expect(() => serializeNewMindMarkdown(moved)).not.toThrow();
+
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children[0]!.summaries).toEqual([
+      { id: "sum-only", text: "唯一子主题概要", startIndex: 0, endIndex: 0 },
+    ]);
+  });
+
+  it("shifts a summary left after an earlier child is deleted, then drops it when emptied", () => {
+    const store = new ChartStore(fixture(), idSequence());
+    store.execute({ type: "add-summary", parentId: "root", text: "全部" });
+    const added = store.execute({ type: "add-sibling", position: "after" });
+    expect(added.changed).toBe(true);
+    const addedId = added.editNodeId!;
+    expect(store.getState().document.root.children.map((child) => child.text)).toEqual(["一", "二", "分支主题"]);
+    // 加在已有子主题末尾的新分支不自动纳入已有概要。
+    expect(store.getState().document.root.summaries![0]).toMatchObject({ startIndex: 0, endIndex: 1 });
+
+    store.execute({ type: "delete-many", ids: ["first"] });
+    expect(store.getState().document.root.children.map((child) => child.id)).toEqual(["second", addedId]);
+    expect(store.getState().document.root.summaries![0]).toMatchObject({ startIndex: 0, endIndex: 0 });
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+
+    store.execute({ type: "delete-many", ids: ["second", addedId] });
+    const root = store.getState().document.root;
+    expect(root.children).toHaveLength(0);
+    expect(root.summaries).toBeUndefined();
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+  });
+
+  it("adjusts a range for insertion inside it but not before or after it", () => {
+    const root = createNode("中心", "root");
+    for (const [id, text] of [["a", "A"], ["b", "B"], ["c", "C"]]) root.children.push(createNode(text!, id!));
+    root.summaries = [{ id: "sum-bc", text: "B、C 概要", startIndex: 1, endIndex: 2 }];
+    const store = new ChartStore({ version: 2, root }, idSequence());
+
+    store.execute({ type: "select", id: "b" });
+    store.execute({ type: "add-sibling", position: "after" });
+    expect(store.getState().document.root.summaries).toEqual([
+      { id: "sum-bc", text: "B、C 概要", startIndex: 1, endIndex: 3 },
+    ]);
+
+    store.execute({ type: "select", id: "a" });
+    store.execute({ type: "add-sibling", position: "before" });
+    expect(store.getState().document.root.summaries).toEqual([
+      { id: "sum-bc", text: "B、C 概要", startIndex: 2, endIndex: 4 },
+    ]);
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+  });
+
+  it("updates both sides when a group moves or a covered topic becomes floating", () => {
+    const root = createNode("中心", "root");
+    const first = createNode("分支甲", "first-group");
+    first.children.push(createNode("甲一", "a1"), createNode("甲二", "a2"));
+    first.summaries = [{ id: "sum-a", text: "甲组概要", startIndex: 0, endIndex: 1 }];
+    const second = createNode("分支乙", "second-group");
+    const third = createNode("分支丙", "third-group");
+    root.children.push(first, second, third);
+    root.summaries = [{ id: "sum-root", text: "乙丙概要", startIndex: 1, endIndex: 2 }];
+    const store = new ChartStore({ version: 2, root }, idSequence());
+
+    store.execute({ type: "move-nodes", ids: ["second-group", "third-group"], parentId: "first-group", index: 0 });
+    let moved = store.getState().document.root;
+    expect(moved.children[0]!.children.map((child) => child.id)).toEqual(["second-group", "third-group", "a1", "a2"]);
+    expect(moved.children[0]!.summaries).toEqual([
+      { id: "sum-a", text: "甲组概要", startIndex: 2, endIndex: 3 },
+    ]);
+    expect(moved.summaries).toBeUndefined();
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+
+    store.undo();
+    store.execute({ type: "move-node-to-floating", id: "second-group", x: 20, y: 30 });
+    moved = store.getState().document.sheets![0]!.root;
+    expect(moved.summaries).toEqual([{ id: "sum-root", text: "乙丙概要", startIndex: 1, endIndex: 1 }]);
+    expect(moved.children.map((child) => child.id)).toEqual(["first-group", "third-group"]);
+    expect(store.getState().document.sheets![0]!.floating![0]!.id).toBe("second-group");
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+
+    store.undo();
+    store.execute({ type: "move-nodes-to-floating", ids: ["second-group", "third-group"], x: 40, y: 50 });
+    const floatingSheet = store.getState().document.sheets![0]!;
+    expect(floatingSheet.root.children.map((child) => child.id)).toEqual(["first-group"]);
+    expect(floatingSheet.root.summaries).toBeUndefined();
+    expect(floatingSheet.floating!.map((child) => child.id)).toEqual(["second-group", "third-group"]);
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
+  });
+
+  it("keeps a summary valid when Backspace promotes a deleted topic's children", () => {
+    const root = createNode("中心", "root");
+    const group = createNode("分支", "group");
+    const removed = createNode("被提升的父主题", "promoted-parent");
+    removed.children.push(createNode("提升的子主题", "promoted-child"));
+    group.children.push(removed, createNode("留下的甲", "keep-a"), createNode("留下的乙", "keep-b"));
+    group.summaries = [{ id: "sum-group", text: "整组概要", startIndex: 0, endIndex: 2 }];
+    root.children.push(group);
+    const store = new ChartStore({ version: 2, root }, idSequence());
+
+    store.execute({ type: "select", id: "promoted-parent" });
+    store.execute({ type: "delete-single" });
+    const after = store.getState().document.root.children[0]!;
+    expect(after.children.map((child) => child.id)).toEqual(["promoted-child", "keep-a", "keep-b"]);
+    expect(after.summaries).toEqual([{ id: "sum-group", text: "整组概要", startIndex: 1, endIndex: 2 }]);
+    expect(() => serializeNewMindMarkdown(store.getState().document)).not.toThrow();
   });
 });

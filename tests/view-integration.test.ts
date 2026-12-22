@@ -5,9 +5,10 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
-import { parseNewMindMarkdown } from "../src/model/file-format";
+import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
+import { createNode } from "../src/model/document";
 import { TFile, Notice } from "./support/obsidian-stub";
 import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
@@ -423,6 +424,16 @@ describe("NewMindView 拖拽反馈", () => {
     return { canvas: canvasFor(), nodeById: view.layout.nodeById };
   }
 
+  function noteWithSummarizedOnlyChild(): string {
+    const root = createNode("中心主题", "root");
+    const target = createNode("目标分支", "term-target");
+    const source = createNode("源分支", "term-source");
+    source.children.push(createNode("待移动的子主题", "term-drag"));
+    source.summaries = [{ id: "term-summary", text: "唯一子主题概要", startIndex: 0, endIndex: 0 }];
+    root.children.push(target, source);
+    return serializeNewMindMarkdown({ version: 2, root });
+  }
+
   function dragNode(from: string, to: { x: number; y: number }): void {
     const { canvas, nodeById } = readyView();
     const source = nodeById.get(from)!;
@@ -634,6 +645,74 @@ describe("NewMindView 拖拽反馈", () => {
     expect(order()).toEqual(before);
     expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
   });
+
+  it("把分支的最后一个子主题拖走后，清除落点胶囊和已无对应子主题的概要", () => {
+    const note = noteWithSummarizedOnlyChild();
+    harness.files.set("逻辑图.md", note);
+    harness.view.setViewData(note, true);
+    const { canvas, nodeById } = readyView();
+    const internals = harness.view as unknown as {
+      dropTarget: unknown;
+      dragIndicator: unknown;
+      dragState: unknown;
+    };
+    const dragged = nodeById.get("term-drag")!;
+    const target = nodeById.get("term-target")!;
+    const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "term-drag")!;
+    const dropX = target.x + target.width + 36;
+    const dropY = target.centerY;
+    el.dispatchEvent(pointer("pointerdown", dragged.centerX, dragged.centerY));
+    canvas.dispatchEvent(pointer("pointermove", dropX, dropY));
+    expect(internals.dropTarget).toMatchObject({ kind: "child", parentId: "term-target" });
+    expect(canvas.querySelector(".newmind-drop-pill")).not.toBeNull();
+
+    expect(() => canvas.dispatchEvent(pointer("pointerup", dropX, dropY))).not.toThrow();
+    expect(canvas.querySelector(".newmind-drop-pill")).toBeNull();
+    expect(internals.dragState).toBeNull();
+    expect(internals.dropTarget).toBeNull();
+    expect(internals.dragIndicator).toBeNull();
+
+    const saved = documentOf(harness.view);
+    const sourceAfter = saved.root.children.find((node) => node.id === "term-source")!;
+    const targetAfter = saved.root.children.find((node) => node.id === "term-target")!;
+    expect(sourceAfter.children).toEqual([]);
+    expect(sourceAfter.summaries).toBeUndefined();
+    expect(targetAfter.children.map((node) => node.id)).toEqual(["term-drag"]);
+  });
+
+  it("落点提交抛出异常时仍清除落点胶囊和拖拽预览", () => {
+    const note = noteWithSummarizedOnlyChild();
+    harness.files.set("逻辑图.md", note);
+    harness.view.setViewData(note, true);
+    const { canvas, nodeById } = readyView();
+    const internals = harness.view as unknown as {
+      commitDrop: (...args: unknown[]) => void;
+      dropTarget: unknown;
+      dragIndicator: unknown;
+    };
+    const original = internals.commitDrop;
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    internals.commitDrop = () => {
+      throw new Error("模拟落点提交失败");
+    };
+    try {
+      const dragged = nodeById.get("term-drag")!;
+      const target = nodeById.get("term-target")!;
+      const el = nodes(harness.view).find((node) => node.getAttribute("data-node-id") === "term-drag")!;
+      el.dispatchEvent(pointer("pointerdown", dragged.centerX, dragged.centerY));
+      canvas.dispatchEvent(pointer("pointermove", target.x + target.width + 36, target.centerY));
+      expect(canvas.querySelector(".newmind-drop-pill")).not.toBeNull();
+
+      expect(() => canvas.dispatchEvent(pointer("pointerup", target.x + target.width + 36, target.centerY))).not.toThrow();
+      expect(canvas.querySelector(".newmind-drop-pill")).toBeNull();
+      expect(internals.dropTarget).toBeNull();
+      expect(internals.dragIndicator).toBeNull();
+      expect(errors).toHaveBeenCalledWith("NewMind: 拖拽落点提交失败", expect.any(Error));
+    } finally {
+      internals.commitDrop = original;
+      errors.mockRestore();
+    }
+  });
 });
 
 describe("NewMindView 保存与冲突", () => {
@@ -704,7 +783,7 @@ describe("NewMindView 保存与冲突", () => {
     button("右").click();
     expect(documentOf(harness.view).root.children[0]!.style).toEqual({ align: "right" });
     button("中").click();
-    expect(documentOf(harness.view).root.children[0]!.style).toBeUndefined();
+    expect(documentOf(harness.view).root.children[0]!.style).toEqual({ align: "center" });
   });
 
   it("备注角标可打开并再次编辑备注", async () => {
@@ -984,5 +1063,196 @@ describe("NewMindView 备注", () => {
 
     await harness.view.save();
     expect(harness.files.get("逻辑图.md")).toContain('"sheets"');
+  });
+});
+
+describe("NewMindView 主题样式检查器", () => {
+  const styleOf = () => documentOf(harness.view).root.style;
+  const section = () =>
+    harness.view.containerEl.querySelector(".newmind-style-section") as HTMLElement;
+  const control = <T extends HTMLElement>(selector: string): T => {
+    const found = harness.view.containerEl.querySelector(selector) as T | null;
+    if (!found) throw new Error(`找不到样式控件：${selector}`);
+    return found;
+  };
+  const change = (selector: string, value: string): void => {
+    const input = control<HTMLInputElement>(selector);
+    input.value = value;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  };
+
+  it("逐字段保存显式覆盖，支持固定默认值、单项恢复、整份清除与撤销", () => {
+    const view = harness.view as unknown as {
+      layout?: { nodeById: Map<string, { fill: string }> };
+    };
+    // 真实视图容器挂在 document 上；附加后才能验证按钮上的按键会冒泡到 window 快捷键处理器。
+    document.body.appendChild(harness.view.containerEl);
+    expect(section().hidden).toBe(false);
+    expect(styleOf()).toBeUndefined();
+    const defaultFill = view.layout!.nodeById.get("root")!.fill.toUpperCase();
+    expect(control<HTMLElement>('[data-style-pin="fill"]').hidden).toBe(false);
+    control<HTMLButtonElement>('[data-style-pin="fill"]').click();
+    expect(styleOf()).toEqual({ fill: defaultFill });
+    expect(control<HTMLElement>('[data-style-state="fill"]').textContent).toBe(`已覆盖 · ${defaultFill}`);
+    expect(control<HTMLElement>('[data-style-pin="fill"]').hidden).toBe(true);
+
+    control<HTMLButtonElement>('[data-style-reset="fill"]').click();
+    expect(styleOf()).toBeUndefined();
+
+    change('[data-style-field="fill"]', "#12ab34");
+    expect(styleOf()).toEqual({ fill: "#12AB34" });
+    change('[data-style-field="borderWidth"]', "6");
+    expect(styleOf()).toEqual({ fill: "#12AB34", borderWidth: 6 });
+    control<HTMLButtonElement>('[data-style-shape="ellipse"]').click();
+    expect(styleOf()).toEqual({ fill: "#12AB34", borderWidth: 6, shape: "ellipse" });
+    expect(control<HTMLButtonElement>('[data-style-shape="ellipse"]').getAttribute("aria-pressed")).toBe("true");
+
+    const right = Array.from(
+      harness.view.containerEl.querySelectorAll(".newmind-format-bar button"),
+    ).find((button) => button.textContent === "右") as HTMLButtonElement;
+    right.click();
+    change('[data-style-field="borderColor"]', "#334455");
+    expect(styleOf()).toEqual({
+      fill: "#12AB34",
+      borderWidth: 6,
+      shape: "ellipse",
+      align: "right",
+      borderColor: "#334455",
+    });
+    expect((control<HTMLInputElement>('[data-style-field="fill"]')).value).toBe("#12ab34");
+    expect(control<HTMLTextAreaElement | HTMLElement>('[data-style-state="borderWidth"]').textContent).toBe(
+      "已覆盖 · 6",
+    );
+
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOf()).toEqual({
+      fill: "#12AB34",
+      borderWidth: 6,
+      shape: "ellipse",
+      align: "right",
+    });
+
+    // 非修饰键在样式按钮上保留原生键盘行为，不能截走 Tab 去新增主题。
+    const beforeChildren = documentOf(harness.view).root.children.length;
+    const tabOnButton = press(control('[data-style-shape="ellipse"]'), { key: "Tab" });
+    expect(tabOnButton.defaultPrevented).toBe(false);
+    expect(documentOf(harness.view).root.children.length).toBe(beforeChildren);
+    // 聚焦按钮时 Ctrl+Z 仍然执行画布撤销，不要求点回画布。
+    const undoOnButton = press(control('[data-style-shape="ellipse"]'), { key: "z", ctrlKey: true });
+    expect(undoOnButton.defaultPrevented).toBe(true);
+    expect(styleOf()).toEqual({ fill: "#12AB34", borderWidth: 6, shape: "ellipse" });
+
+    // 非法宽度不写入文档，界面回到已保存的显式值。
+    change('[data-style-field="borderWidth"]', "13");
+    expect(styleOf()).toEqual({ fill: "#12AB34", borderWidth: 6, shape: "ellipse" });
+    expect(control<HTMLInputElement>('[data-style-field="borderWidth"]').value).toBe("6");
+
+    const beforeClear = styleOf();
+    control<HTMLButtonElement>('[data-style-clear]').click();
+    expect(styleOf()).toBeUndefined();
+    expect(control<HTMLButtonElement>('[data-style-shape="rounded"]').getAttribute("aria-pressed")).toBe("true");
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOf()).toEqual(beforeClear);
+  });
+
+  it("多选时隐藏并禁用样式区，输入控件不会触发画布快捷键", () => {
+    const view = harness.view as unknown as {
+      viewport: { x: number; y: number; scale: number };
+      render: () => void;
+      layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
+    };
+    view.viewport = { x: 0, y: 0, scale: 1 };
+    view.render();
+    const selectWithShift = (id: string): void => {
+      view.viewport = { x: 0, y: 0, scale: 1 };
+      view.render();
+      const node = view.layout.nodeById.get(id)!;
+      const element = nodes(harness.view).find((entry) => entry.getAttribute("data-node-id") === id)!;
+      const event = new MouseEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: node.centerX,
+        clientY: node.centerY,
+        shiftKey: true,
+      });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      element.dispatchEvent(event);
+    };
+    selectWithShift("topic-3");
+    selectWithShift("topic-4");
+    expect(section().hidden).toBe(true);
+    expect(control<HTMLInputElement>('[data-style-field="fill"]').disabled).toBe(true);
+    expect(control<HTMLButtonElement>('[data-style-shape="ellipse"]').disabled).toBe(true);
+    expect(control<HTMLButtonElement>('[data-style-clear]').disabled).toBe(true);
+
+    const key = new KeyboardEvent("keydown", {
+      key: "Enter",
+      bubbles: true,
+      cancelable: true,
+    });
+    control<HTMLInputElement>('[data-style-field="fill"]').dispatchEvent(key);
+    expect(key.defaultPrevented).toBe(false);
+    expect(documentOf(harness.view).root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      "topic-2",
+      "topic-3",
+      "topic-4",
+    ]);
+  });
+
+  it("拖动跟手卡绘制主题的检查器样式", () => {
+    const view = harness.view as unknown as {
+      store: { execute: (command: unknown) => unknown };
+      viewport: { x: number; y: number; scale: number };
+      render: () => void;
+      layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
+    };
+    view.store.execute({
+      type: "patch-topic",
+      id: "topic-1",
+      patch: {
+        style: {
+          fill: "#112233",
+          textColor: "#FAFAFA",
+          borderColor: "#FF0000",
+          borderWidth: 4,
+          shape: "ellipse",
+          align: "right",
+        },
+      },
+    });
+    view.viewport = { x: 0, y: 0, scale: 1 };
+    view.render();
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    Object.defineProperty(canvas, "setPointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "releasePointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "hasPointerCapture", { value: () => false });
+    const pointer = (type: string, x: number, y: number): MouseEvent => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      return event;
+    };
+    const node = view.layout.nodeById.get("topic-1")!;
+    const element = nodes(harness.view).find((entry) => entry.getAttribute("data-node-id") === "topic-1")!;
+    element.dispatchEvent(pointer("pointerdown", node.centerX, node.centerY));
+    canvas.dispatchEvent(pointer("pointermove", node.centerX + 30, node.centerY + 20));
+    const card = canvas.querySelector(".newmind-drag-card") as HTMLElement;
+    expect(card).not.toBeNull();
+    const probe = document.createElement("div");
+    probe.style.background = "#112233";
+    probe.style.color = "#FAFAFA";
+    probe.style.outlineColor = "#FF0000";
+    expect(card.style.borderRadius).toBe("50%");
+    expect(card.style.outlineStyle).toBe("solid");
+    expect(card.style.outlineWidth).toBe("4px");
+    expect(card.style.outlineOffset).toBe("-2px");
+    expect(card.style.outlineColor).toBe(probe.style.outlineColor);
+    expect(card.style.backgroundColor).toBe(probe.style.backgroundColor);
+    expect(card.style.color).toBe(probe.style.color);
+    expect(card.style.textAlign).toBe("right");
+    expect(card.querySelector<HTMLElement>(".newmind-drag-card-label")!.style.textAlign).toBe("right");
+    canvas.dispatchEvent(pointer("pointerup", node.centerX + 30, node.centerY + 20));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
   });
 });

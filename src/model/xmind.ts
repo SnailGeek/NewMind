@@ -9,6 +9,7 @@ import {
   type Relationship,
   type StructureType,
   type TopicSummary,
+  type TopicStyle,
 } from "./document";
 
 export type XMindResource = { src: string; bytes: Uint8Array };
@@ -20,9 +21,292 @@ export type XMindImportResult = {
 export type XMindExportOptions = {
   loadResource?: (src: string) => Uint8Array | undefined | Promise<Uint8Array | undefined>;
   appVersion?: string;
+  /** 导出完成前接收可读提示；未提供时仍正常写出文件。 */
+  onWarnings?: (warnings: string[]) => void;
 };
 
 type Json = Record<string, unknown>;
+
+type StyleIssueKind =
+  | "font"
+  | "fill-effect"
+  | "fill-invalid"
+  | "text-invalid"
+  | "border-effect"
+  | "border-color-invalid"
+  | "border-width-invalid"
+  | "shape-invalid"
+  | "align-invalid"
+  | "other-style";
+
+const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const SHAPE_CLASS_BY_STYLE: Record<string, string | undefined> = {
+  rounded: "org.xmind.topicShape.roundedRect",
+  rect: "org.xmind.topicShape.rect",
+  ellipse: "org.xmind.topicShape.ellipse",
+};
+const STYLE_BY_SHAPE_CLASS: Record<string, TopicStyle["shape"] | undefined> = {
+  "org.xmind.topicShape.roundedRect": "rounded",
+  "org.xmind.topicShape.rect": "rect",
+  "org.xmind.topicShape.ellipse": "ellipse",
+};
+const ALIGN_VALUES = new Set<string>(["left", "center", "right"]);
+const FONT_STYLE_KEYS = new Set<string>(["fontFamily", "fontSize", "fontWeight"]);
+const TEXT_STYLE_KEYS = new Set<string>([
+  "fo:text-transform",
+  "fo:text-decoration",
+  "fo:text-bullet",
+  "fo:background-color",
+  "cjk-font-family",
+  "fo:margin-left",
+  "fo:margin-right",
+  "fo:margin-top",
+  "fo:margin-bottom",
+]);
+const SUPPORTED_STYLE_KEYS = new Set<string>([
+  "fill",
+  "textColor",
+  "borderColor",
+  "borderWidth",
+  "shape",
+  "align",
+]);
+const STYLE_ISSUE_TEXT: Record<"import" | "export", Record<StyleIssueKind, string>> = {
+  import: {
+    font: "的字体、字号、字重或文字装饰暂不支持，已忽略",
+    "fill-effect": "的填充含渐变、纹理或半透明效果，暂不支持，已忽略",
+    "fill-invalid": "的填充不是不透明纯色 #RRGGBB，已忽略",
+    "text-invalid": "的文字颜色不是不透明纯色 #RRGGBB，已忽略",
+    "border-effect": "的边框含渐变效果，暂不支持，已忽略",
+    "border-color-invalid": "的边框颜色不是不透明纯色 #RRGGBB，已忽略",
+    "border-width-invalid": "的边框宽度不是 1–12 的整数，已忽略",
+    "shape-invalid": "使用了暂不支持的形状，已忽略",
+    "align-invalid": "的文字对齐不是 left、center 或 right，已忽略",
+    "other-style": "含渐变、纹理、透明度、线型等其他显式样式，暂不支持，已忽略",
+  },
+  export: {
+    font: "的字体、字号、字重或文字装饰暂不支持写入 .xmind，已忽略",
+    "fill-effect": "的渐变、纹理或半透明填充暂不支持写入 .xmind，已忽略",
+    "fill-invalid": "的填充不是不透明纯色 #RRGGBB，未写入 .xmind",
+    "text-invalid": "的文字颜色不是不透明纯色 #RRGGBB，未写入 .xmind",
+    "border-effect": "的渐变边框暂不支持写入 .xmind，已忽略",
+    "border-color-invalid": "的边框颜色不是不透明纯色 #RRGGBB，未写入 .xmind",
+    "border-width-invalid": "的边框宽度不是 1–12 的整数，未写入 .xmind",
+    "shape-invalid": "使用了暂不支持的形状，未写入 .xmind",
+    "align-invalid": "的文字对齐不是 left、center 或 right，未写入 .xmind",
+    "other-style": "含暂不支持的显式样式，未写入 .xmind",
+  },
+};
+
+class TopicStyleIssueCollector {
+  private readonly phase: "import" | "export";
+  private readonly groups = new Map<StyleIssueKind, { count: number; examples: string[] }>();
+
+  constructor(phase: "import" | "export") {
+    this.phase = phase;
+  }
+
+  add(kind: StyleIssueKind, topicTitle: string): void {
+    let group = this.groups.get(kind);
+    if (!group) {
+      group = { count: 0, examples: [] };
+      this.groups.set(kind, group);
+    }
+    group.count += 1;
+    const title = topicTitle.trim() || "未命名主题";
+    if (group.examples.length < 3 && !group.examples.includes(title)) group.examples.push(title);
+  }
+
+  messages(): string[] {
+    return Array.from(this.groups.entries()).map(([kind, group]) => {
+      const examples = group.examples.map((title) => `「${title}」`).join("、");
+      const subjects =
+        group.count > group.examples.length
+          ? `${examples} 等 ${group.count} 个主题`
+          : `${examples}（${group.count} 个主题）`;
+      return `主题样式${this.phase === "import" ? "降级" : "提示"}：${subjects}${STYLE_ISSUE_TEXT[this.phase][kind]}。`;
+    });
+  }
+}
+
+function isOpaqueHexColor(value: unknown): value is string {
+  return typeof value === "string" && COLOR_PATTERN.test(value);
+}
+
+function isInheritedStyleValue(value: unknown): boolean {
+  return typeof value === "string" && value.trim().toLowerCase() === "inherited";
+}
+
+function isNonOpaqueOpacity(value: unknown): boolean {
+  if (value === undefined || isInheritedStyleValue(value)) return false;
+  if (typeof value === "number") return value < 1;
+  if (typeof value !== "string") return true;
+  const text = value.trim();
+  if (text === "100%") return false;
+  const number = Number(text.endsWith("%") ? text.slice(0, -1) : text);
+  if (!Number.isFinite(number)) return true;
+  return text.endsWith("%") ? number < 100 : number < 1;
+}
+
+function parseXMindBorderWidth(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isInteger(value) && value >= 1 && value <= 12 ? value : undefined;
+  }
+  if (typeof value !== "string") return undefined;
+  const match = /^(\d+)(?:\.0+)?\s*(?:pt|px)?$/i.exec(value.trim());
+  if (!match) return undefined;
+  const width = Number(match[1]);
+  return Number.isInteger(width) && width >= 1 && width <= 12 ? width : undefined;
+}
+
+function isValidExportBorderWidth(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 12;
+}
+
+function exportTopicStyle(
+  style: TopicStyle,
+  issues: TopicStyleIssueCollector,
+  topicTitle: string,
+): Record<string, string> {
+  const properties: Record<string, string> = {};
+  const issueKinds = new Set<StyleIssueKind>();
+
+  if (style.fill !== undefined) {
+    if (isOpaqueHexColor(style.fill)) properties["svg:fill"] = style.fill.toUpperCase();
+    else issueKinds.add("fill-invalid");
+  }
+  if (style.textColor !== undefined) {
+    if (isOpaqueHexColor(style.textColor)) properties["fo:color"] = style.textColor.toUpperCase();
+    else issueKinds.add("text-invalid");
+  }
+  if (style.borderColor !== undefined) {
+    if (isOpaqueHexColor(style.borderColor)) properties["border-line-color"] = style.borderColor.toUpperCase();
+    else issueKinds.add("border-color-invalid");
+  }
+  if (style.borderWidth !== undefined) {
+    if (isValidExportBorderWidth(style.borderWidth)) properties["border-line-width"] = `${style.borderWidth}pt`;
+    else issueKinds.add("border-width-invalid");
+  }
+  if (style.shape !== undefined) {
+    const shapeClass = SHAPE_CLASS_BY_STYLE[style.shape];
+    if (shapeClass) properties["shape-class"] = shapeClass;
+    else issueKinds.add("shape-invalid");
+  }
+  if (style.align !== undefined) {
+    if (ALIGN_VALUES.has(style.align)) properties["fo:text-align"] = style.align;
+    else issueKinds.add("align-invalid");
+  }
+
+  for (const [key, value] of Object.entries(style)) {
+    if (value === undefined || SUPPORTED_STYLE_KEYS.has(key)) continue;
+    issueKinds.add(FONT_STYLE_KEYS.has(key) ? "font" : "other-style");
+  }
+  for (const kind of issueKinds) issues.add(kind, topicTitle);
+  return properties;
+}
+
+function importTopicStyle(
+  topic: Json,
+  issues: TopicStyleIssueCollector,
+  topicTitle: string,
+): TopicStyle | undefined {
+  const properties = asRecord(asRecord(topic.style)?.properties);
+  if (!properties) return undefined;
+
+  const style: TopicStyle = {};
+  const issueKinds = new Set<StyleIssueKind>();
+  const handled = new Set<string>();
+  const fillHasEffect =
+    isNonOpaqueOpacity(properties["svg:opacity"]) ||
+    ["color-gradient", "fill-gradient"].some(
+      (key) => key in properties && !isInheritedStyleValue(properties[key]),
+    ) ||
+    ("fill-pattern" in properties &&
+      !isInheritedStyleValue(properties["fill-pattern"]) &&
+      properties["fill-pattern"] !== "solid");
+
+  for (const key of ["svg:opacity", "color-gradient", "fill-gradient", "fill-pattern"]) {
+    if (key in properties) handled.add(key);
+  }
+  if (fillHasEffect) issueKinds.add("fill-effect");
+  if ("svg:fill" in properties) {
+    handled.add("svg:fill");
+    const value = properties["svg:fill"];
+    if (!fillHasEffect && !isInheritedStyleValue(value)) {
+      if (isOpaqueHexColor(value)) style.fill = value.toUpperCase();
+      else issueKinds.add("fill-invalid");
+    }
+  }
+
+  if ("fo:color" in properties) {
+    handled.add("fo:color");
+    const value = properties["fo:color"];
+    if (!isInheritedStyleValue(value)) {
+      if (isOpaqueHexColor(value)) style.textColor = value.toUpperCase();
+      else issueKinds.add("text-invalid");
+    }
+  }
+
+  const borderHasEffect =
+    "border-gradient" in properties && !isInheritedStyleValue(properties["border-gradient"]);
+  if ("border-gradient" in properties) handled.add("border-gradient");
+  if (borderHasEffect) issueKinds.add("border-effect");
+  if ("border-line-color" in properties) {
+    handled.add("border-line-color");
+    const value = properties["border-line-color"];
+    if (!borderHasEffect && !isInheritedStyleValue(value)) {
+      if (isOpaqueHexColor(value)) style.borderColor = value.toUpperCase();
+      else issueKinds.add("border-color-invalid");
+    }
+  }
+  if ("border-line-width" in properties) {
+    handled.add("border-line-width");
+    const value = properties["border-line-width"];
+    if (!isInheritedStyleValue(value)) {
+      const width = parseXMindBorderWidth(value);
+      if (width !== undefined) style.borderWidth = width;
+      else issueKinds.add("border-width-invalid");
+    }
+  }
+  if ("shape-class" in properties) {
+    handled.add("shape-class");
+    const value = properties["shape-class"];
+    if (!isInheritedStyleValue(value)) {
+      const shape = typeof value === "string" ? STYLE_BY_SHAPE_CLASS[value] : undefined;
+      if (shape) style.shape = shape;
+      else issueKinds.add("shape-invalid");
+    }
+  }
+  if ("fo:text-align" in properties) {
+    handled.add("fo:text-align");
+    const value = properties["fo:text-align"];
+    if (!isInheritedStyleValue(value)) {
+      if (typeof value === "string" && ALIGN_VALUES.has(value)) {
+        style.align = value as NonNullable<TopicStyle["align"]>;
+      }
+      else issueKinds.add("align-invalid");
+    }
+  }
+  if (
+    "border-line-pattern" in properties &&
+    (isInheritedStyleValue(properties["border-line-pattern"]) ||
+      properties["border-line-pattern"] === "solid")
+  ) {
+    handled.add("border-line-pattern");
+  }
+
+  for (const [key, value] of Object.entries(properties)) {
+    if (handled.has(key) || isInheritedStyleValue(value)) continue;
+    const isFont =
+      key.startsWith("fo:font") ||
+      key === "cjk-font-family" ||
+      key === "font-family" ||
+      TEXT_STYLE_KEYS.has(key);
+    issueKinds.add(isFont ? "font" : "other-style");
+  }
+  for (const kind of issueKinds) issues.add(kind, topicTitle);
+  return Object.keys(style).length > 0 ? style : undefined;
+}
 
 const STRUCTURE_TO_XMIND: Record<StructureType, string> = {
   "logic-right": "org.xmind.ui.logic.right",
@@ -88,6 +372,7 @@ async function exportTopic(
   resources: Map<string, Uint8Array>,
   warnings: string[],
   exported: Map<string, Json>,
+  styleIssues: TopicStyleIssueCollector,
   loadResource?: XMindExportOptions["loadResource"],
   isRoot = false,
 ): Promise<Json> {
@@ -95,6 +380,10 @@ async function exportTopic(
   ids.set(node.id, id);
   const topic: Json = { id, ...(isRoot ? { class: "topic" } : {}), title: node.text };
   exported.set(node.id, topic);
+  if (node.style) {
+    const styleProperties = exportTopicStyle(node.style, styleIssues, node.text);
+    if (Object.keys(styleProperties).length > 0) topic.style = { properties: styleProperties };
+  }
   if (node.note) topic.notes = { plain: { content: node.note } };
   if (node.labels && node.labels.length > 0) topic.labels = [...node.labels];
   if (node.markers && node.markers.length > 0) {
@@ -129,11 +418,13 @@ async function exportTopic(
 
   const attached: Json[] = [];
   for (const child of node.children) {
-    attached.push(await exportTopic(child, ids, resources, warnings, exported, loadResource));
+    attached.push(await exportTopic(child, ids, resources, warnings, exported, styleIssues, loadResource));
   }
   const children: Json = { attached };
   if (node.callout) {
-    children.callout = [await exportTopic(node.callout, ids, resources, warnings, exported, loadResource)];
+    children.callout = [
+      await exportTopic(node.callout, ids, resources, warnings, exported, styleIssues, loadResource),
+    ];
   }
   if (node.summaries && node.summaries.length > 0) {
     const summaryEntries: Json[] = [];
@@ -230,6 +521,7 @@ function attachBoundaries(
 /** 把 NewMind 文档写成 XMind 26 可读的 zip。 */
 export async function exportXMind(document: NewMindDocument, options: XMindExportOptions = {}): Promise<Uint8Array> {
   const warnings: string[] = [];
+  const styleIssues = new TopicStyleIssueCollector("export");
   const resources = new Map<string, Uint8Array>();
   const sheets: NewMindSheet[] = document.sheets ?? [
     { id: document.activeSheetId ?? "sheet_default", title: "Sheet 1", root: document.root },
@@ -244,6 +536,7 @@ export async function exportXMind(document: NewMindDocument, options: XMindExpor
       resources,
       warnings,
       exported,
+      styleIssues,
       options.loadResource,
       true,
     );
@@ -293,6 +586,8 @@ export async function exportXMind(document: NewMindDocument, options: XMindExpor
   files["manifest.json"] = strToU8(
     JSON.stringify({ "file-entries": Object.fromEntries(Object.keys(files).map((key) => [key, {}])) }),
   );
+  warnings.push(...styleIssues.messages());
+  options.onWarnings?.([...warnings]);
   return zipSync(files, { level: 0 });
 }
 
@@ -321,6 +616,7 @@ function importTopic(
   resources: Map<string, string>,
   warnings: string[],
   sheetBoundaries: Boundary[],
+  styleIssues: TopicStyleIssueCollector,
 ): NewMindNode | null {
   const topic = asRecord(value);
   if (!topic) return null;
@@ -329,6 +625,8 @@ function importTopic(
   const notes = importNotes(topic.notes);
   if (notes.warning) warnings.push(notes.warning);
   const node: NewMindNode = { id, text: title, children: [] };
+  const style = importTopicStyle(topic, styleIssues, title);
+  if (style) node.style = style;
   if (notes.note) node.note = notes.note;
   if (Array.isArray(topic.labels)) {
     const labels = topic.labels.filter((label): label is string => typeof label === "string");
@@ -374,7 +672,7 @@ function importTopic(
   const children = asRecord(topic.children);
   const attached = asArray(children?.attached);
   for (const child of attached) {
-    const imported = importTopic(child, resources, warnings, sheetBoundaries);
+    const imported = importTopic(child, resources, warnings, sheetBoundaries, styleIssues);
     if (imported) node.children.push(imported);
   }
 
@@ -407,7 +705,7 @@ function importTopic(
 
   const callout = asArray(children?.callout)[0];
   if (callout) {
-    const imported = importTopic(callout, resources, warnings, sheetBoundaries);
+    const imported = importTopic(callout, resources, warnings, sheetBoundaries, styleIssues);
     if (imported) {
       const copy = { ...imported, children: [] };
       node.callout = copy;
@@ -474,6 +772,7 @@ export function importXMind(
   if (rawSheets.length === 0) throw new Error("content.json 中没有画布。");
 
   const resources = new Map<string, string>();
+  const styleIssues = new TopicStyleIssueCollector("import");
   const saved: XMindResource[] = [];
   for (const [path, data] of Object.entries(entries)) {
     if (!path.startsWith("resources/") && !path.startsWith("attachments/")) continue;
@@ -488,7 +787,7 @@ export function importXMind(
     const sheet = asRecord(rawSheet);
     if (!sheet) continue;
     const boundaries: Boundary[] = [];
-    const root = importTopic(sheet.rootTopic, resources, warnings, boundaries);
+    const root = importTopic(sheet.rootTopic, resources, warnings, boundaries, styleIssues);
     if (!root) continue;
     const relationships: Relationship[] = [];
     for (const raw of asArray(sheet.relationships)) {
@@ -511,7 +810,7 @@ export function importXMind(
     const floating: NewMindNode[] = [];
     const detached = asArray(asRecord(asRecord(sheet.rootTopic)?.children)?.detached);
     for (const raw of detached) {
-      const node = importTopic(raw, resources, warnings, boundaries);
+      const node = importTopic(raw, resources, warnings, boundaries, styleIssues);
       if (!node) continue;
       const position = asRecord(asRecord(raw)?.position);
       node.position = { x: numberOr(position?.x, 0), y: numberOr(position?.y, 0) };
@@ -540,6 +839,7 @@ export function importXMind(
     });
   }
   if (sheets.length === 0) throw new Error("没有可导入的画布。");
+  warnings.push(...styleIssues.messages());
 
   let activeSheetId = sheets[0]!.id;
   const metadataBytes = entries["metadata.json"];

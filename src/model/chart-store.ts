@@ -32,6 +32,8 @@ export type TopicPatch = {
   attachment?: TopicAttachment | null;
   audio?: TopicAudio | null;
   equation?: string | null;
+  /** 仅合并给出的样式字段；null 删除字段（对象）或整份样式（null）。 */
+  style?: Partial<TopicStyle> | null;
 };
 
 export type ChartCommand =
@@ -117,6 +119,54 @@ function findLocation(
     if (result) return result;
   }
   return null;
+}
+
+/** 单主题命令也接受当前工作表的浮动主题。 */
+function findTopic(document: NewMindDocument, id: string): NewMindNode | undefined {
+  const tree = findLocation(document.root, id)?.node;
+  if (tree) return tree;
+  for (const floating of activeSheet(document).floating ?? []) {
+    const found = findLocation(floating, id)?.node;
+    if (found) return found;
+  }
+  return undefined;
+}
+
+/**
+ * 子主题是概要范围的坐标系。移走子主题后，让仍留在原父主题下的概要跟着原范围收缩或左移；
+ * 覆盖的子主题全部被移走时，概要本身也一并移除，避免文档留下越界的 endIndex。
+ */
+function adjustSummariesForRemoval(parent: NewMindNode, index: number, count = 1): void {
+  if (!parent.summaries || count <= 0) return;
+  const next = parent.summaries.flatMap((summary) => {
+    let startIndex = -1;
+    let endIndex = -1;
+    for (let position = summary.startIndex; position <= summary.endIndex; position += 1) {
+      if (position >= index && position < index + count) continue;
+      const mapped = position < index ? position : position - count;
+      if (startIndex < 0) startIndex = mapped;
+      endIndex = mapped;
+    }
+    return startIndex < 0 ? [] : [{ ...summary, startIndex, endIndex }];
+  });
+  if (next.length > 0) parent.summaries = next;
+  else delete parent.summaries;
+}
+
+/**
+ * 新子主题落在概要范围内部时扩展范围；落在范围之前则把整个范围右移。
+ * 插在范围末尾之后不会自动纳入概要。
+ */
+function adjustSummariesForInsertion(parent: NewMindNode, index: number, count = 1): void {
+  if (!parent.summaries || count <= 0) return;
+  for (const summary of parent.summaries) {
+    if (index <= summary.startIndex) {
+      summary.startIndex += count;
+      summary.endIndex += count;
+    } else if (index <= summary.endIndex) {
+      summary.endIndex += count;
+    }
+  }
 }
 
 function cloneState(state: ChartState): ChartState {
@@ -285,7 +335,9 @@ export class ChartStore {
           delete location.node.collapsed;
         } else {
           const offset = command.position === "after" ? 1 : 0;
-          location.parent.children.splice(location.index + offset, 0, sibling);
+          const insertIndex = location.index + offset;
+          location.parent.children.splice(insertIndex, 0, sibling);
+          adjustSummariesForInsertion(location.parent, insertIndex);
         }
         return mutation(document, sibling.id, sibling.id, true);
       }
@@ -293,6 +345,7 @@ export class ChartStore {
         if (!location?.parent) return unchanged();
         const siblings = location.parent.children;
         siblings.splice(location.index, 1);
+        adjustSummariesForRemoval(location.parent, location.index);
         const next = siblings[location.index] ?? siblings[location.index - 1] ?? location.parent;
         return mutation(document, next.id);
       }
@@ -300,6 +353,8 @@ export class ChartStore {
         if (!location?.parent) return unchanged();
         const promoted = location.node.children;
         location.parent.children.splice(location.index, 1, ...promoted);
+        adjustSummariesForRemoval(location.parent, location.index);
+        adjustSummariesForInsertion(location.parent, location.index, promoted.length);
         return mutation(document, promoted[0]?.id ?? location.parent.id);
       }
       case "add-sheet": {
@@ -401,14 +456,17 @@ export class ChartStore {
         if (ids.size === 0) return unchanged();
         let removed = 0;
         const prune = (parent: NewMindNode): void => {
-          parent.children = parent.children.filter((child) => {
+          // 从后往前摘除，前面子主题的下标与概要范围不会因后面的删除而提前变化。
+          for (let index = parent.children.length - 1; index >= 0; index -= 1) {
+            const child = parent.children[index]!;
             if (ids.has(child.id)) {
+              parent.children.splice(index, 1);
+              adjustSummariesForRemoval(parent, index);
               removed += 1;
-              return false;
+            } else {
+              prune(child);
             }
-            prune(child);
-            return true;
-          });
+          }
         };
         prune(document.root);
         if (removed === 0) return unchanged();
@@ -465,6 +523,7 @@ export class ChartStore {
           oldParent = treeSource.parent;
           oldIndex = treeSource.index;
           [moved] = oldParent.children.splice(oldIndex, 1);
+          adjustSummariesForRemoval(oldParent, oldIndex);
         } else if (floatingIndex >= 0 && sheet.floating) {
           [moved] = sheet.floating.splice(floatingIndex, 1);
           if (sheet.floating.length === 0) delete sheet.floating;
@@ -475,6 +534,7 @@ export class ChartStore {
         let index = Math.max(0, Math.min(command.index, targetParent.children.length));
         if (oldParent === targetParent && oldIndex < index) index -= 1;
         targetParent.children.splice(index, 0, moved);
+        adjustSummariesForInsertion(targetParent, index);
         delete targetParent.collapsed;
         return mutation(withSheets, moved.id);
       }
@@ -499,6 +559,7 @@ export class ChartStore {
           if (located?.parent) {
             const [node] = located.parent.children.splice(located.index, 1);
             if (!node) continue;
+            adjustSummariesForRemoval(located.parent, located.index);
             // 目标父级里排在插入点之前的组员被摘走后，插入点要相应前移。
             if (located.parent === targetParent && located.index < command.index) removedBefore += 1;
             delete node.position;
@@ -519,6 +580,7 @@ export class ChartStore {
 
         const index = Math.max(0, Math.min(command.index - removedBefore, targetParent.children.length));
         targetParent.children.splice(index, 0, ...detached);
+        adjustSummariesForInsertion(targetParent, index, detached.length);
         delete targetParent.collapsed;
         return mutation(withSheets, detached[0]!.id);
       }
@@ -531,6 +593,7 @@ export class ChartStore {
         let moved: NewMindNode | undefined;
         if (treeSource?.parent) {
           [moved] = treeSource.parent.children.splice(treeSource.index, 1);
+          adjustSummariesForRemoval(treeSource.parent, treeSource.index);
         } else {
           const list = sheet.floating ?? [];
           const index = list.findIndex((node) => node.id === command.id);
@@ -552,6 +615,7 @@ export class ChartStore {
           if (located) {
             if (located.parent === null) return unchanged();
             const [node] = located.parent.children.splice(located.index, 1);
+            adjustSummariesForRemoval(located.parent, located.index);
             if (node) {
               delete node.position;
               moved.push(node);
@@ -652,7 +716,7 @@ export class ChartStore {
         return mutation(document, state.selectedId);
       }
       case "set-style": {
-        const target = findLocation(document.root, command.id)?.node;
+        const target = findTopic(document, command.id);
         if (!target) return unchanged();
         const style = command.style ? { ...command.style } : undefined;
         if (JSON.stringify(target.style ?? null) === JSON.stringify(style ?? null)) return unchanged();
@@ -661,7 +725,7 @@ export class ChartStore {
         return mutation(document, state.selectedId);
       }
       case "patch-topic": {
-        const target = findLocation(document.root, command.id)?.node;
+        const target = findTopic(document, command.id);
         if (!target) return unchanged();
         const patch = command.patch;
         let dirty = false;
@@ -735,6 +799,35 @@ export class ChartStore {
             if (equation === undefined) delete target.equation;
             else target.equation = equation;
             dirty = true;
+          }
+        }
+        if ("style" in patch) {
+          const incoming = patch.style;
+          if (incoming === null || incoming === undefined) {
+            if (target.style !== undefined) {
+              delete target.style;
+              dirty = true;
+            }
+          } else {
+            const merged: Partial<TopicStyle> = { ...(target.style ?? {}) };
+            let styleChanged = false;
+            for (const key of Object.keys(incoming) as Array<keyof TopicStyle>) {
+              const value = incoming[key];
+              if (value === undefined || value === null) {
+                if (key in merged) {
+                  delete merged[key];
+                  styleChanged = true;
+                }
+              } else if (merged[key] !== value) {
+                (merged as Record<string, unknown>)[key] = value;
+                styleChanged = true;
+              }
+            }
+            if (styleChanged) {
+              if (Object.keys(merged).length === 0) delete target.style;
+              else target.style = merged as TopicStyle;
+              dirty = true;
+            }
           }
         }
         return dirty ? mutation(document, state.selectedId) : unchanged();

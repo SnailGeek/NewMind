@@ -134,23 +134,40 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
   }
 
   for (const box of scene.boxes) {
-    const rect = element("rect");
-    setAttributes(rect, {
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      rx: box.rx,
-      fill: box.fill,
-      ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
-    });
-    if (box.isNode) {
-      rect.setAttribute("data-node-id", box.id.slice(0, -":box".length));
-      rect.setAttribute("class", "newmind-node");
-    } else if (box.id === "drop-bar") {
-      rect.setAttribute("class", "newmind-drop-pill");
+    let shape: SVGElement;
+    if (box.shape === "ellipse") {
+      const ellipse = element("ellipse");
+      setAttributes(ellipse, {
+        cx: box.x + box.width / 2,
+        cy: box.y + box.height / 2,
+        rx: box.width / 2,
+        ry: box.height / 2,
+        fill: box.fill,
+        ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
+        ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
+      });
+      shape = ellipse;
+    } else {
+      const rect = element("rect");
+      setAttributes(rect, {
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        rx: box.rx,
+        fill: box.fill,
+        ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
+        ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
+      });
+      shape = rect;
     }
-    group.appendChild(rect);
+    if (box.isNode) {
+      shape.setAttribute("data-node-id", box.id.slice(0, -":box".length));
+      shape.setAttribute("class", "newmind-node");
+    } else if (box.id === "drop-bar") {
+      shape.setAttribute("class", "newmind-drop-pill");
+    }
+    group.appendChild(shape);
   }
 
   for (const image of scene.images) {
@@ -169,26 +186,44 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
   }
 
   for (const outline of scene.outlines) {
-    const rect = element("rect");
-    setAttributes(rect, {
-      x: outline.x,
-      y: outline.y,
-      width: outline.width,
-      height: outline.height,
-      rx: outline.rx,
-      fill: outline.fill ?? "none",
-      stroke: outline.stroke,
-      "stroke-width": outline.strokeWidth,
-      opacity: outline.opacity,
-      "pointer-events": "none",
-    });
-    if (outline.dash) rect.setAttribute("stroke-dasharray", outline.dash.join(" "));
-    if (outline.id.endsWith(":drop")) rect.setAttribute("class", "newmind-drop-target");
-    if (outline.id.endsWith(":drop-slot")) rect.setAttribute("class", "newmind-drop-slot");
-    if (outline.id.startsWith("drop-frame")) {
-      rect.setAttribute("class", `newmind-drop-frame newmind-${outline.id}`);
+    let shape: SVGElement;
+    if (outline.shape === "ellipse") {
+      const ellipse = element("ellipse");
+      setAttributes(ellipse, {
+        cx: outline.x + outline.width / 2,
+        cy: outline.y + outline.height / 2,
+        rx: outline.width / 2,
+        ry: outline.height / 2,
+        fill: outline.fill ?? "none",
+        stroke: outline.stroke,
+        "stroke-width": outline.strokeWidth,
+        opacity: outline.opacity,
+        "pointer-events": "none",
+      });
+      shape = ellipse;
+    } else {
+      const rect = element("rect");
+      setAttributes(rect, {
+        x: outline.x,
+        y: outline.y,
+        width: outline.width,
+        height: outline.height,
+        rx: outline.rx,
+        fill: outline.fill ?? "none",
+        stroke: outline.stroke,
+        "stroke-width": outline.strokeWidth,
+        opacity: outline.opacity,
+        "pointer-events": "none",
+      });
+      shape = rect;
     }
-    group.appendChild(rect);
+    if (outline.dash) shape.setAttribute("stroke-dasharray", outline.dash.join(" "));
+    if (outline.id.endsWith(":drop")) shape.setAttribute("class", "newmind-drop-target");
+    if (outline.id.endsWith(":drop-slot")) shape.setAttribute("class", "newmind-drop-slot");
+    if (outline.id.startsWith("drop-frame")) {
+      shape.setAttribute("class", `newmind-drop-frame newmind-${outline.id}`);
+    }
+    group.appendChild(shape);
   }
 
   for (const text of scene.texts) {

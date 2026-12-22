@@ -16,6 +16,7 @@ import {
   type PaletteEntry,
 } from "../model/themes";
 import { activeCompact, activeSheet, activeStructure } from "../model/document";
+import { resolveTopicStyle, type TopicAlign, type TopicShape } from "../model/topic-style";
 
 export const FONT_FAMILY = 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
 export const CANVAS_COLOR = "#0D0D0D";
@@ -63,6 +64,14 @@ export type LayoutNode = TextStyle & {
   lineHeight: number;
   fill: string;
   textColor: string;
+  shape: TopicShape;
+  align: TopicAlign;
+  borderColor: string;
+  borderWidth: number;
+  borderEnabled: boolean;
+  /** 文字对齐的活动区距主题左右缘的间距；椭圆使用内接安全区的边界。 */
+  paddingLeft: number;
+  paddingRight: number;
   collapsed: boolean;
   hasChildren: boolean;
   hasNote: boolean;
@@ -140,6 +149,7 @@ const ROOT_SIBLING_GAP = 70;
 const OTHER_SIBLING_GAP = 24;
 const ROOT_STEM = 25;
 const DOWN_GAP = 84;
+const ELLIPSE_TEXT_INSET = 2;
 
 function metricsFor(depth: number, fontScale = 1): TopicMetrics {
   const base = depth === 0 ? ROOT_METRICS : depth === 1 ? BRANCH_METRICS : CHILD_METRICS;
@@ -176,6 +186,109 @@ function measureNode(node: NewMindNode, depth: number, measureText: MeasureText,
     image,
     extra,
   };
+}
+
+type FittedText = {
+  fontSize: number;
+  lineHeight: number;
+  paddingLeft: number;
+  paddingRight: number;
+};
+
+/**
+ * 形状切换不改变节点的占用尺寸。椭圆不扩盒，而是在盒内寻找能容纳所有文字行的
+ * 最大字号，并返回在这个垂直跨度上仍然位于椭圆内部的对齐边界。
+ */
+function fitTopicText(
+  metrics: TopicMetrics,
+  lines: string[],
+  width: number,
+  height: number,
+  extra: number,
+  shape: TopicShape,
+  fontFamily: string,
+  borderWidth: number,
+  measureText: MeasureText,
+): FittedText {
+  if (shape !== "ellipse") {
+    return {
+      fontSize: metrics.fontSize,
+      lineHeight: metrics.lineHeight,
+      paddingLeft: metrics.paddingX,
+      paddingRight: metrics.paddingX,
+    };
+  }
+  const inset = Math.max(borderWidth / 2, 0) + ELLIPSE_TEXT_INSET;
+  const rx = width / 2 - inset;
+  const ry = height / 2 - inset;
+  const fitAt = (factor: number): FittedText | null => {
+    const fontSize = metrics.fontSize * factor;
+    const lineHeight = metrics.lineHeight * factor;
+    if (rx <= 0 || ry <= 0) return null;
+    const blockHalf = (lines.length * lineHeight) / 2;
+    const blockCenterOffset = -extra / 2;
+    const top = blockCenterOffset - blockHalf;
+    const bottom = blockCenterOffset + blockHalf;
+    const yExtent = Math.max(Math.abs(top), Math.abs(bottom));
+    if (yExtent >= ry) return null;
+    const halfWidth = rx * Math.sqrt(1 - (yExtent * yExtent) / (ry * ry));
+    const textStyle = { fontFamily, fontSize, fontWeight: metrics.fontWeight };
+    const widest = lines.reduce((widestLine, line) => Math.max(widestLine, measureText(line, textStyle)), 0);
+    if (widest > halfWidth * 2 + 1e-6) return null;
+    return {
+      fontSize,
+      lineHeight,
+      paddingLeft: width / 2 - halfWidth,
+      paddingRight: width / 2 - halfWidth,
+    };
+  };
+  const full = fitAt(1);
+  if (full) return full;
+  let low = 0.001;
+  let high = 1;
+  let best = fitAt(low) ?? {
+    fontSize: metrics.fontSize * low,
+    lineHeight: metrics.lineHeight * low,
+    paddingLeft: width / 2,
+    paddingRight: width / 2,
+  };
+  for (let step = 0; step < 28; step += 1) {
+    const mid = (low + high) / 2;
+    const fitted = fitAt(mid);
+    if (fitted) {
+      best = fitted;
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+  return best;
+}
+
+/** 点击命中与绘制共用同一套形状几何：圆角、直角、椭圆。 */
+export function hitTestLayoutNode(
+  node: Pick<LayoutNode, "x" | "y" | "width" | "height" | "shape">,
+  x: number,
+  y: number,
+): boolean {
+  const localX = x - node.x;
+  const localY = y - node.y;
+  if (localX < 0 || localY < 0 || localX > node.width || localY > node.height) return false;
+  if (node.shape === "rect") return true;
+  if (node.shape === "ellipse") {
+    const rx = node.width / 2;
+    const ry = node.height / 2;
+    if (rx <= 0 || ry <= 0) return false;
+    const dx = (localX - rx) / rx;
+    const dy = (localY - ry) / ry;
+    return dx * dx + dy * dy <= 1;
+  }
+  const radius = Math.min(16, node.width / 2, node.height / 2);
+  const nearestX = Math.max(radius, Math.min(node.width - radius, localX));
+  const nearestY = Math.max(radius, Math.min(node.height - radius, localY));
+  const dx = localX - nearestX;
+  const dy = localY - nearestY;
+  return dx * dx + dy * dy <= radius * radius + 1e-6;
 }
 
 function roman(value: number): string {
@@ -230,6 +343,24 @@ function buildLayoutNode(
 ): LayoutNode {
   const { metrics, width, height, image, extra } = measureNode(node, depth, measureText, fontScale);
   const paletteEntry = branchIndex === null ? null : palette[branchIndex % palette.length]!;
+  const resolved = resolveTopicStyle(node, {
+    fill: depth === 0 ? "#FFFFFF" : depth === 1 ? paletteEntry!.branch : paletteEntry!.child,
+    textColor: depth === 0 ? "#000000" : depth === 1 ? paletteEntry!.branchText : paletteEntry!.childText,
+  });
+  const textLines = node.text
+    .split("\n")
+    .map((line, index) => `${index === 0 ? (prefix ?? "") : ""}${line}`);
+  const fitted = fitTopicText(
+    metrics,
+    textLines,
+    width,
+    height,
+    extra,
+    resolved.shape,
+    fontFamily,
+    resolved.borderWidth,
+    measureText,
+  );
   const textAreaHeight = height - extra;
   const equationY = y + textAreaHeight + EQUATION_HEIGHT / 2;
   const imageTop = y + textAreaHeight + (node.equation === undefined ? 0 : EQUATION_HEIGHT) + IMAGE_GAP / 2;
@@ -266,11 +397,18 @@ function buildLayoutNode(
     hasAttachment: node.attachment !== undefined,
     hasAudio: node.audio !== undefined,
     fontFamily,
-    fontSize: metrics.fontSize,
+    fontSize: fitted.fontSize,
     fontWeight: metrics.fontWeight,
-    lineHeight: metrics.lineHeight,
-    fill: depth === 0 ? "#FFFFFF" : depth === 1 ? paletteEntry!.branch : paletteEntry!.child,
-    textColor: depth === 0 ? "#000000" : depth === 1 ? paletteEntry!.branchText : paletteEntry!.childText,
+    lineHeight: fitted.lineHeight,
+    fill: resolved.fill,
+    textColor: resolved.textColor,
+    shape: resolved.shape,
+    align: resolved.align,
+    borderColor: resolved.borderColor,
+    borderWidth: resolved.borderWidth,
+    borderEnabled: resolved.borderEnabled,
+    paddingLeft: fitted.paddingLeft,
+    paddingRight: fitted.paddingRight,
     collapsed: node.collapsed === true,
     hasChildren: node.children.length > 0,
     hasNote: node.note !== undefined,

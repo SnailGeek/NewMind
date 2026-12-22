@@ -16,6 +16,7 @@ import {
   type NewMindNode,
   type NumberingPattern,
   type StructureType,
+  type TopicStyle,
 } from "../model/document";
 import { toggleMark, type RichTextMark } from "../model/rich-text";
 import {
@@ -29,11 +30,22 @@ import { paintScene } from "../render/svg-painter";
 import {
   CANVAS_COLOR,
   createTextMeasurer,
+  hitTestLayoutNode,
   layoutChart,
   type ChartLayout,
   type LayoutNode,
   type MeasureText,
 } from "../layout/layout-chart";
+import {
+  DEFAULT_BORDER_WIDTH,
+  isEditableBorderWidth,
+  isOpaqueHexColor,
+  isSupportedTopicAlign,
+  isSupportedTopicShape,
+  normalizeOpaqueHexColor,
+  type TopicAlign,
+  type TopicShape,
+} from "../model/topic-style";
 import { buildDocumentIndex, resolveDropTarget, type DocumentIndex, type DropTarget } from "../layout/drop-target";
 import {
   draggedBounds,
@@ -177,6 +189,20 @@ export class NewMindView extends TextFileView {
   private fontFamilySelectEl: HTMLSelectElement | null = null;
   private fontSizeInputEl: HTMLInputElement | null = null;
   private lineWidthInputEl: HTMLInputElement | null = null;
+  private styleSectionEl: HTMLElement | null = null;
+  private styleColorInputs = new Map<"fill" | "textColor" | "borderColor", HTMLInputElement>();
+  private styleColorStates = new Map<"fill" | "textColor" | "borderColor", HTMLElement>();
+  private styleColorResetButtons = new Map<"fill" | "textColor" | "borderColor", HTMLButtonElement>();
+  private styleColorPinButtons = new Map<"fill" | "textColor" | "borderColor", HTMLButtonElement>();
+  private styleBorderWidthInputEl: HTMLInputElement | null = null;
+  private styleBorderWidthStateEl: HTMLElement | null = null;
+  private styleBorderWidthResetEl: HTMLButtonElement | null = null;
+  private styleShapeButtons = new Map<TopicShape, HTMLButtonElement>();
+  private styleShapeStateEl: HTMLElement | null = null;
+  private styleShapeResetEl: HTMLButtonElement | null = null;
+  private styleClearButtonEl: HTMLButtonElement | null = null;
+  private alignButtons = new Map<TopicAlign, HTMLButtonElement>();
+  private alignResetButtonEl: HTMLButtonElement | null = null;
   private markerButtons = new Map<string, HTMLButtonElement>();
   private zoomLabelEl: HTMLElement | null = null;
   private statusEl: HTMLElement | null = null;
@@ -310,9 +336,20 @@ export class NewMindView extends TextFileView {
       swatch.addClass("newmind-format-swatch");
     }
     addFormat("默认色", "恢复默认文字颜色", () => this.applyRichMark({ color: undefined }));
-    addFormat("左", "左对齐", () => this.applyAlign("left"));
-    addFormat("中", "居中", () => this.applyAlign("center"));
-    addFormat("右", "右对齐", () => this.applyAlign("right"));
+    for (const [align, label, title] of [
+      ["left", "左", "左对齐"],
+      ["center", "中", "居中"],
+      ["right", "右", "右对齐"],
+    ] as const) {
+      const button = addFormat(label, title, () => this.applyAlign(align));
+      button.tabIndex = 0;
+      button.dataset.align = align;
+      this.alignButtons.set(align, button);
+    }
+    const alignReset = addFormat("默认", "恢复默认对齐（居中）", () => this.resetAlign());
+    alignReset.tabIndex = 0;
+    alignReset.dataset.alignReset = "";
+    this.alignResetButtonEl = alignReset;
 
     this.buildInspector(canvas);
     this.buildFindBar(canvas);
@@ -719,7 +756,12 @@ export class NewMindView extends TextFileView {
     editor.style.fontFamily = node.fontFamily;
     editor.style.color = node.textColor;
     editor.style.caretColor = node.textColor;
-    editor.style.borderRadius = `${16 * this.viewport.scale}px`;
+    editor.style.textAlign = node.align;
+    editor.style.paddingLeft = `${node.paddingLeft * this.viewport.scale}px`;
+    editor.style.paddingRight = `${node.paddingRight * this.viewport.scale}px`;
+    editor.style.borderRadius =
+      node.shape === "ellipse" ? "50%" : node.shape === "rect" ? "0px" : `${16 * this.viewport.scale}px`;
+    editor.style.boxShadow = "none";
     this.applyEditorMetrics(node);
   }
 
@@ -727,7 +769,7 @@ export class NewMindView extends TextFileView {
     const editor = this.editorEl;
     if (!editor) return;
     const scale = this.viewport.scale;
-    const available = Math.max(40, node.width - 24);
+    const available = Math.max(1, node.width - node.paddingLeft - node.paddingRight);
     const style = { fontFamily: node.fontFamily, fontSize: node.fontSize, fontWeight: node.fontWeight };
     let lines = 0;
     for (const line of editor.value.split("\n")) {
@@ -807,15 +849,56 @@ export class NewMindView extends TextFileView {
   }
 
   private applyAlign(align: "left" | "center" | "right"): void {
-    const store = this.store;
-    if (!store) return;
-    const id = store.getState().selectedId;
-    const target = findNode(store.getState().document.root, id);
+    const target = this.editableStyleTarget();
     if (!target) return;
-    const style = { ...(target.style ?? {}) };
-    if (align === "center") delete style.align;
-    else style.align = align;
-    store.execute({ type: "set-style", id, style });
+    this.setStyleFields({ align });
+  }
+
+  private resetAlign(): void {
+    const target = this.editableStyleTarget();
+    if (!target) return;
+    this.resetStyleField("align");
+  }
+
+  private findTopicById(id: string): NewMindNode | null {
+    const document = this.currentDocument();
+    if (!document) return null;
+    const tree = findNode(document.root, id);
+    if (tree) return tree;
+    for (const floating of activeSheet(document).floating ?? []) {
+      const found = findNode(floating, id);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  private editableStyleTarget(): NewMindNode | null {
+    const store = this.store;
+    if (!store) return null;
+    const id = store.getState().selectedId;
+    if (this.selectedRelationshipId) return null;
+    if (this.selectedIds.size > 1) return null;
+    if (this.selectedIds.size === 1 && !this.selectedIds.has(id)) return null;
+    return this.findTopicById(id);
+  }
+
+  private setStyleFields(patch: TopicStyle): void {
+    const store = this.store;
+    const target = this.editableStyleTarget();
+    if (!store || !target) return;
+    store.execute({ type: "patch-topic", id: target.id, patch: { style: patch } });
+    this.render();
+  }
+
+  private resetStyleField(field: keyof TopicStyle): void {
+    const store = this.store;
+    const target = this.editableStyleTarget();
+    if (!store || !target) return;
+    store.execute({
+      type: "patch-topic",
+      id: target.id,
+      patch: { style: { [field]: undefined } as TopicStyle },
+    });
     this.render();
   }
 
@@ -1029,6 +1112,200 @@ export class NewMindView extends TextFileView {
       this.store.execute({ type: "set-theme", theme: { lineWidth: value } });
       this.render();
     });
+
+    const styleSection = panel.createDiv({ cls: "newmind-inspector-section newmind-style-section" });
+    styleSection.hidden = true;
+    this.styleSectionEl = styleSection;
+    styleSection.createDiv({ cls: "newmind-inspector-label", text: "主题样式" });
+
+    const addColorRow = (
+      field: "fill" | "textColor" | "borderColor",
+      label: string,
+    ): void => {
+      const row = styleSection.createDiv({ cls: "newmind-inspector-row newmind-style-row" });
+      row.createSpan({ cls: "newmind-inspector-hint newmind-style-label", text: label });
+      const input = row.createEl("input", {
+        cls: "newmind-style-color",
+        attr: {
+          type: "color",
+          "aria-label": label,
+          title: `${label}（未设置时跟随默认）`,
+          "data-style-field": field,
+        },
+      });
+      this.styleColorInputs.set(field, input);
+      this.registerDomEvent(input, "change", () => {
+        const value = normalizeOpaqueHexColor(input.value);
+        if (value === null) {
+          this.render();
+          return;
+        }
+        this.setStyleFields({ [field]: value } as TopicStyle);
+      });
+
+      const state = row.createSpan({ cls: "newmind-style-state" });
+      state.dataset.styleState = field;
+      this.styleColorStates.set(field, state);
+
+      const pin = row.createEl("button", {
+        cls: "newmind-inspector-button newmind-style-button",
+        text: "固定",
+        attr: {
+          type: "button",
+          title: `将当前默认${label}固定为显式覆盖`,
+          "aria-label": `固定覆盖${label}`,
+          "data-style-pin": field,
+        },
+      });
+      pin.hidden = true;
+      this.styleColorPinButtons.set(field, pin);
+      this.registerDomEvent(pin, "click", (event) => {
+        event.preventDefault();
+        const target = this.editableStyleTarget();
+        const layoutNode = target ? this.layout?.nodeById.get(target.id) : null;
+        if (!target || !layoutNode) return;
+        const value = field === "fill" ? layoutNode.fill : field === "textColor" ? layoutNode.textColor : layoutNode.borderColor;
+        const normalized = normalizeOpaqueHexColor(value);
+        if (normalized !== null) this.setStyleFields({ [field]: normalized } as TopicStyle);
+      });
+
+      const reset = row.createEl("button", {
+        cls: "newmind-inspector-button newmind-style-button",
+        text: "恢复默认",
+        attr: {
+          type: "button",
+          title: `恢复默认${label}`,
+          "aria-label": `恢复默认${label}`,
+          "data-style-reset": field,
+        },
+      });
+      reset.disabled = true;
+      this.styleColorResetButtons.set(field, reset);
+      this.registerDomEvent(reset, "click", (event) => {
+        event.preventDefault();
+        this.resetStyleField(field);
+      });
+    };
+    addColorRow("fill", "填充");
+    addColorRow("textColor", "文字");
+    addColorRow("borderColor", "边框");
+
+    const widthRow = styleSection.createDiv({ cls: "newmind-inspector-row newmind-style-row" });
+    widthRow.createSpan({ cls: "newmind-inspector-hint newmind-style-label", text: "边框宽度" });
+    this.styleBorderWidthInputEl = widthRow.createEl("input", {
+      cls: "newmind-inspector-input newmind-style-width-input",
+      attr: {
+        type: "number",
+        min: "1",
+        max: "12",
+        step: "1",
+        inputmode: "numeric",
+        placeholder: "无边框",
+        "aria-label": "边框宽度",
+        "data-style-field": "borderWidth",
+      },
+    });
+    this.registerDomEvent(this.styleBorderWidthInputEl, "change", () => {
+      const input = this.styleBorderWidthInputEl;
+      if (!input) return;
+      const raw = input.value.trim();
+      if (raw === "") {
+        this.resetStyleField("borderWidth");
+        return;
+      }
+      const value = Number(raw);
+      if (!isEditableBorderWidth(value)) {
+        this.render();
+        return;
+      }
+      this.setStyleFields({ borderWidth: value });
+    });
+    const widthState = widthRow.createSpan({ cls: "newmind-style-state" });
+    widthState.dataset.styleState = "borderWidth";
+    this.styleBorderWidthStateEl = widthState;
+    const widthReset = widthRow.createEl("button", {
+      cls: "newmind-inspector-button newmind-style-button",
+      text: "恢复默认",
+      attr: {
+        type: "button",
+        title: "恢复默认边框宽度",
+        "aria-label": "恢复默认边框宽度",
+        "data-style-reset": "borderWidth",
+      },
+    });
+    widthReset.disabled = true;
+    this.styleBorderWidthResetEl = widthReset;
+    this.registerDomEvent(widthReset, "click", (event) => {
+      event.preventDefault();
+      this.resetStyleField("borderWidth");
+    });
+
+    const shapeHeading = styleSection.createDiv({ cls: "newmind-inspector-hint newmind-style-subheading", text: "形状" });
+    shapeHeading.dataset.styleSubheading = "shape";
+    const shapeRow = styleSection.createDiv({ cls: "newmind-style-shapes" });
+    const shapes: Array<{ value: TopicShape; label: string; title: string }> = [
+      { value: "rounded", label: "圆角", title: "圆角矩形" },
+      { value: "rect", label: "直角", title: "直角矩形" },
+      { value: "ellipse", label: "椭圆", title: "椭圆" },
+    ];
+    for (const shape of shapes) {
+      const button = shapeRow.createEl("button", {
+        cls: "newmind-style-shape",
+        text: shape.label,
+        attr: {
+          type: "button",
+          title: `${shape.title}（点击保存为显式样式）`,
+          "aria-label": `${shape.title}形状`,
+          "data-style-shape": shape.value,
+        },
+      });
+      this.styleShapeButtons.set(shape.value, button);
+      this.registerDomEvent(button, "click", (event) => {
+        event.preventDefault();
+        this.setStyleFields({ shape: shape.value });
+      });
+    }
+    const shapeMeta = styleSection.createDiv({ cls: "newmind-style-meta" });
+    const shapeState = shapeMeta.createSpan({ cls: "newmind-style-state" });
+    shapeState.dataset.styleState = "shape";
+    this.styleShapeStateEl = shapeState;
+    const shapeReset = shapeMeta.createEl("button", {
+      cls: "newmind-inspector-button newmind-style-button",
+      text: "恢复默认",
+      attr: {
+        type: "button",
+        title: "恢复默认形状",
+        "aria-label": "恢复默认形状",
+        "data-style-reset": "shape",
+      },
+    });
+    shapeReset.disabled = true;
+    this.styleShapeResetEl = shapeReset;
+    this.registerDomEvent(shapeReset, "click", (event) => {
+      event.preventDefault();
+      this.resetStyleField("shape");
+    });
+
+    const clearRow = styleSection.createDiv({ cls: "newmind-style-clear-row" });
+      const clear = clearRow.createEl("button", {
+        cls: "newmind-inspector-button newmind-style-clear",
+        text: "清除主题样式",
+        attr: {
+          type: "button",
+          title: "清除这个主题的全部显式样式",
+          "aria-label": "清除主题样式",
+          "data-style-clear": "",
+        },
+      });
+    clear.disabled = true;
+    this.styleClearButtonEl = clear;
+    this.registerDomEvent(clear, "click", (event) => {
+      event.preventDefault();
+      const target = this.editableStyleTarget();
+      if (!target || !this.store || !target.style) return;
+      this.store.execute({ type: "patch-topic", id: target.id, patch: { style: null } });
+      this.render();
+    });
   }
 
   private buildFindBar(canvas: HTMLElement): void {
@@ -1158,8 +1435,12 @@ export class NewMindView extends TextFileView {
     const document = this.store?.getState().document;
     if (!file || !document) return;
     try {
+      let exportWarnings: string[] = [];
       const bytes = await exportXMind(document, {
         appVersion: "0.1.0",
+        onWarnings: (warnings) => {
+          exportWarnings = warnings;
+        },
         loadResource: async (src) => {
           if (/^https?:/i.test(src) || src.startsWith("xap:")) return undefined;
           try {
@@ -1171,7 +1452,8 @@ export class NewMindView extends TextFileView {
       });
       const target = file.path.replace(/\.md$/i, "") + ".xmind";
       await this.app.vault.adapter.writeBinary(target, bytes.slice().buffer);
-      new Notice(`已导出 ${target}`);
+      const warning = exportWarnings.length > 0 ? `；${exportWarnings.slice(0, 3).join("；")}` : "";
+      new Notice(`已导出 ${target}${warning}`);
     } catch (error) {
       new Notice(`导出 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1401,7 +1683,7 @@ export class NewMindView extends TextFileView {
   private toggleMarker(markerId: string): void {
     const store = this.store;
     if (!store) return;
-    const target = findNode(store.getState().document.root, store.getState().selectedId);
+    const target = this.findTopicById(store.getState().selectedId);
     if (!target) return;
     const markers = [...(target.markers ?? [])];
     const index = markers.indexOf(markerId);
@@ -1586,9 +1868,7 @@ export class NewMindView extends TextFileView {
     const panel = this.inspectorEl;
     if (!panel) return;
     const store = this.store;
-    const target = store
-      ? findNode(store.getState().document.root, store.getState().selectedId)
-      : null;
+    const target = store ? this.findTopicById(store.getState().selectedId) : null;
     if (!target || this.error) {
       panel.hidden = true;
       return;
@@ -1631,9 +1911,135 @@ export class NewMindView extends TextFileView {
         this.lineWidthInputEl.value = String(theme.lineWidth);
       }
     }
+    this.syncStyleControls(target);
   }
 
-  private commitText(id: string, text: string): void {    const store = this.store;
+  private syncStyleControls(target: NewMindNode | null): void {
+    const section = this.styleSectionEl;
+    if (!section) return;
+    const layoutNode = target ? this.layout?.nodeById.get(target.id) : null;
+    const editable = Boolean(target && layoutNode && this.editableStyleTarget());
+    const canShow = editable && layoutNode !== null && layoutNode !== undefined;
+    section.hidden = !canShow;
+    const style = target?.style ?? {};
+    const explicitFill = isOpaqueHexColor(style.fill) ? normalizeOpaqueHexColor(style.fill)! : undefined;
+    const explicitText = isOpaqueHexColor(style.textColor) ? normalizeOpaqueHexColor(style.textColor)! : undefined;
+    const explicitBorderColor = isOpaqueHexColor(style.borderColor)
+      ? normalizeOpaqueHexColor(style.borderColor)!
+      : undefined;
+    const explicitBorderWidth =
+      typeof style.borderWidth === "number" && Number.isFinite(style.borderWidth) && style.borderWidth > 0
+        ? style.borderWidth
+        : undefined;
+    const explicitShape = isSupportedTopicShape(style.shape) ? style.shape : undefined;
+    const explicitAlign = isSupportedTopicAlign(style.align) ? style.align : undefined;
+
+    for (const [align, button] of this.alignButtons) {
+      const active = editable && layoutNode?.align === align;
+      button.disabled = !editable;
+      button.toggleClass("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    if (this.alignResetButtonEl) {
+      this.alignResetButtonEl.disabled = !editable || explicitAlign === undefined;
+    }
+
+    if (!canShow || !layoutNode) {
+      for (const input of this.styleColorInputs.values()) input.disabled = true;
+      for (const input of this.styleColorPinButtons.values()) input.disabled = true;
+      for (const button of this.styleColorResetButtons.values()) button.disabled = true;
+      if (this.styleBorderWidthInputEl) this.styleBorderWidthInputEl.disabled = true;
+      if (this.styleBorderWidthResetEl) this.styleBorderWidthResetEl.disabled = true;
+      for (const button of this.styleShapeButtons.values()) button.disabled = true;
+      if (this.styleShapeResetEl) this.styleShapeResetEl.disabled = true;
+      if (this.styleClearButtonEl) this.styleClearButtonEl.disabled = true;
+      section.dataset.editable = "false";
+      return;
+    }
+    section.hidden = false;
+
+    const syncColor = (
+      field: "fill" | "textColor" | "borderColor",
+      label: string,
+      explicit: string | undefined,
+      effective: string,
+    ): void => {
+      const input = this.styleColorInputs.get(field);
+      const state = this.styleColorStates.get(field);
+      const pin = this.styleColorPinButtons.get(field);
+      const reset = this.styleColorResetButtons.get(field);
+      const canonical = normalizeOpaqueHexColor(effective) ?? effective.toUpperCase();
+      const stateText = explicit !== undefined ? `已覆盖 · ${explicit}` : `默认 · ${canonical}`;
+      if (input) {
+        input.disabled = false;
+        input.value = (explicit ?? canonical).toLowerCase();
+        input.title = `${label}：${stateText}。选择颜色将保存为显式覆盖。`;
+      }
+      if (state) {
+        state.textContent = stateText;
+        state.dataset.explicit = String(explicit !== undefined);
+        state.dataset.styleState = field;
+      }
+      if (pin) {
+        pin.hidden = explicit !== undefined;
+        pin.disabled = explicit !== undefined;
+      }
+      if (reset) reset.disabled = explicit === undefined;
+    };
+    syncColor("fill", "填充", explicitFill, layoutNode.fill);
+    syncColor("textColor", "文字", explicitText, layoutNode.textColor);
+    syncColor("borderColor", "边框", explicitBorderColor, layoutNode.borderColor);
+
+    const widthInput = this.styleBorderWidthInputEl;
+    if (widthInput) {
+      widthInput.disabled = false;
+      if (document.activeElement !== widthInput) {
+        widthInput.value = explicitBorderWidth !== undefined ? String(explicitBorderWidth) : "";
+      }
+      widthInput.placeholder =
+        explicitBorderWidth !== undefined
+          ? "1–12"
+          : layoutNode.borderEnabled
+            ? `默认 ${DEFAULT_BORDER_WIDTH}`
+            : "无边框";
+      const widthText =
+        explicitBorderWidth !== undefined
+          ? `已覆盖 · ${explicitBorderWidth}`
+          : layoutNode.borderEnabled
+            ? `默认 · ${DEFAULT_BORDER_WIDTH}`
+            : "无边框";
+      if (this.styleBorderWidthStateEl) {
+        this.styleBorderWidthStateEl.textContent = widthText;
+        this.styleBorderWidthStateEl.dataset.explicit = String(explicitBorderWidth !== undefined);
+      }
+      if (this.styleBorderWidthResetEl) {
+        this.styleBorderWidthResetEl.disabled = explicitBorderWidth === undefined;
+      }
+    }
+
+    const shapeLabels: Record<TopicShape, string> = { rounded: "圆角矩形", rect: "直角矩形", ellipse: "椭圆" };
+    for (const [shape, button] of this.styleShapeButtons) {
+      const active = layoutNode.shape === shape;
+      button.disabled = false;
+      button.toggleClass("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    if (this.styleShapeStateEl) {
+      this.styleShapeStateEl.textContent =
+        explicitShape !== undefined
+          ? `已覆盖 · ${shapeLabels[explicitShape]}`
+          : `默认 · ${shapeLabels[layoutNode.shape]}`;
+      this.styleShapeStateEl.dataset.explicit = String(explicitShape !== undefined);
+    }
+    if (this.styleShapeResetEl) this.styleShapeResetEl.disabled = explicitShape === undefined;
+    if (this.styleClearButtonEl) {
+      this.styleClearButtonEl.disabled = !target?.style || Object.keys(style).length === 0;
+    }
+    section.dataset.editable = "true";
+  }
+
+  private commitText(id: string, text: string): void {
+    const store = this.store;
     if (!store) return;
     const target = findNode(store.getState().document.root, id);
     if (!target || normalizeNewlines(target.text) === normalizeNewlines(text)) {
@@ -1975,7 +2381,7 @@ export class NewMindView extends TextFileView {
     const y = (clientY - rect.top - this.viewport.y) / this.viewport.scale;
     for (let index = layout.nodes.length - 1; index >= 0; index -= 1) {
       const node = layout.nodes[index]!;
-      if (x >= node.x && x <= node.x + node.width && y >= node.y && y <= node.y + node.height) return node.id;
+      if (hitTestLayoutNode(node, x, y)) return node.id;
     }
     return null;
   }
@@ -2429,13 +2835,30 @@ export class NewMindView extends TextFileView {
     const scale = this.viewport.scale;
     card.style.width = `${node.width * scale}px`;
     card.style.height = `${node.height * scale}px`;
-    card.style.borderRadius = `${16 * scale}px`;
+    card.style.borderRadius =
+      node.shape === "ellipse" ? "50%" : node.shape === "rect" ? "0px" : `${16 * scale}px`;
+    card.style.padding = `0 ${node.paddingRight * scale}px 0 ${node.paddingLeft * scale}px`;
     card.style.fontSize = `${node.fontSize * scale}px`;
     card.style.lineHeight = `${node.lineHeight * scale}px`;
     card.style.fontWeight = String(node.fontWeight);
     card.style.fontFamily = node.fontFamily;
     card.style.background = node.fill;
     card.style.color = node.textColor;
+    card.style.textAlign = node.align;
+    // 与 SVG 的居中描边一致：outline 不参与盒模型，并向形状边界内外各展开一半线宽。
+    if (node.borderEnabled) {
+      card.style.outlineStyle = "solid";
+      card.style.outlineWidth = `${node.borderWidth * scale}px`;
+      card.style.outlineColor = node.borderColor;
+      card.style.outlineOffset = `${(-node.borderWidth * scale) / 2}px`;
+    } else {
+      card.style.outlineStyle = "none";
+      card.style.outlineWidth = "0px";
+      card.style.outlineColor = "transparent";
+      card.style.outlineOffset = "0px";
+    }
+    const label = card.querySelector<HTMLElement>(".newmind-drag-card-label");
+    if (label) label.style.textAlign = node.align;
   }
 
   private updateDragCard(clientX: number, clientY: number): void {
@@ -2581,14 +3004,23 @@ export class NewMindView extends TextFileView {
       // 无效落点（如浮动主题的同级/父级槽）不提交，预览与原位完全不动。
       const dropped = drag.moved && target !== null && indicator !== null && indicator.kind !== "invalid";
       let before: Map<string, DOMRect> | null = null;
-      if (dropped && target) {
-        before = this.captureNodeRects();
-        const rect = base ? this.dragLeaderRect(base) : null;
-        this.commitDrop(ids, target, rect && point ? { point, rect } : undefined);
+      let droppedSuccessfully = false;
+      try {
+        if (dropped && target) {
+          before = this.captureNodeRects();
+          const rect = base ? this.dragLeaderRect(base) : null;
+          this.commitDrop(ids, target, rect && point ? { point, rect } : undefined);
+          droppedSuccessfully = true;
+        }
+      } catch (error) {
+        // 提交期间的异常（例如持久化/订阅者报错）不能让落点条和跟手卡停在屏幕上。
+        console.error("NewMind: 拖拽落点提交失败", error);
+      } finally {
+        this.clearDragPreview();
+        this.hideDragCard();
+        this.render();
       }
-      this.clearDragPreview();
-      this.render();
-      if (before) this.animateMovedNodes(before);
+      if (droppedSuccessfully && before) this.animateMovedNodes(before);
       return;
     }
     if (this.panState && event.pointerId === this.panState.pointerId) this.endPan();
@@ -2743,6 +3175,22 @@ export class NewMindView extends TextFileView {
 
   private onWindowKeydown(event: KeyboardEvent): void {
     if (this.editingId) return;
+    const eventTarget = event.target;
+    if (eventTarget instanceof Element) {
+      if (
+        eventTarget.closest(
+          'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+        )
+      ) {
+        return;
+      }
+      if (
+        eventTarget.closest(".newmind-inspector button, .newmind-format-bar button") &&
+        !(event.ctrlKey || event.metaKey)
+      ) {
+        return;
+      }
+    }
     if (!this.isActiveView()) return;
     if (document.querySelector(".modal-container") !== null) return;
     const store = this.store;
