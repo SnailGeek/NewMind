@@ -2,7 +2,7 @@
 
 > **状态**：2026-12-23 更新版（v3）。在 2026-12-22 v2（取代 2026-12-21 初版“主题样式尚无闭环”判断）基础上，纳入已合入的 P0-1 修复与已完成的 P0-2 真机互导验收；初版和 v2 可由 Git 历史查看。
 >
-> **当前基线**：`dev` / `fad246f`（在 `197691c` 的六项主题样式闭环之上合入 P0-1：保留单 Sheet XMind 导入数据并修复关系线颜色；本工作分支领先 `origin/dev` 1 个提交，尚未推送）。
+> **当前基线**：`dev` / `4b9c3a8`（与 `origin/dev` 同步并已推送；包含 `fad246f` 的 P0-1：保留单 Sheet XMind 导入数据并修复关系线颜色，以及 P0-2 真机验收报告和本差距文档的合入）。
 >
 > **问题**：当前 NewMind Obsidian 插件与 XMind 26/27 本地桌面版相比还差什么？后续改造按什么顺序投入？
 >
@@ -24,13 +24,13 @@
 
 | 项 | 当前事实 | 证据 |
 | --- | --- | --- |
-| 分支 / 提交 | `dev`，`fad246f`；已合入 P0-1，本地领先 `origin/dev` 1 个提交（本差距文档与验收报告另行提交），未推送 | Git 状态与提交记录 |
+| 分支 / 提交 | `dev`，`4b9c3a8`；已推送并与 `origin/dev` 同步；代码修复为 `fad246f`（P0-1），随后合并 P0-2 报告与本差距文档 | Git 状态与提交记录 |
 | 版本 | 插件 `2.0.0`，`isDesktopOnly: true`，运行依赖仅 `fflate` | [`manifest.json`](../../manifest.json)、[`package.json`](../../package.json) |
 | 文件与数据版本 | `.newmind.md` 为带 frontmatter 与 JSON 代码块的 Markdown 包裹格式，数据版本 `2`，兼容读取 v1 并迁移 | [`src/model/file-format.ts`](../../src/model/file-format.ts)、[`src/model/document.ts`](../../src/model/document.ts) |
 | 自动化验证 | `npm test`：16 个测试文件、232 个用例通过；`npm run build`、`npm run smoke` 通过 | P0-1 修复及本次合入后验证；jsdom 的 canvas `getContext` 提示属环境噪声 |
 | 真机互导验收 | 已在隔离 Obsidian 1.15.1 与 XMind 27.01.05089 中完成 P0-2；方向 2（NewMind → XMind）六项通过，方向 1（XMind → NewMind）受 F1 阻断，F2/F3 待修 | [真机互导验收报告](../../docs/qa/xmind-style-interop-2026-12-22.md)；基线为 `197691c`，合入 P0-1 后尚未联合复验 |
 
-> 测试结果是对当前 `fad246f` 的自动化覆盖声明；真机结果以独立报告为准，不能用单元测试全绿替代。旧盘点中“测试因 EPERM 没跑成”只属于 2026-12-21 初版的环境状态，已过时。
+> 测试结果是对当前代码基线 `fad246f` 的自动化覆盖声明（`4b9c3a8` 仅合入文档，不改代码）；真机结果以独立报告为准，不能用单元测试全绿替代。旧盘点中“测试因 EPERM 没跑成”只属于 2026-12-21 初版的环境状态，已过时。
 
 ### 1.2 XMind 版本口径
 
