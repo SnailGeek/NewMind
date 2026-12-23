@@ -3,7 +3,8 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { layoutChart, hitTestLayoutNode, type MeasureText } from "../src/layout/layout-chart";
 import { ChartStore } from "../src/model/chart-store";
-import { validateDocument, type NewMindDocument, type TopicStyle } from "../src/model/document";
+import type { NewMindDocument, TopicStyle } from "../src/model/document";
+import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
 import { resolveTopicStyle } from "../src/model/topic-style";
 import { exportXMind, importXMind } from "../src/model/xmind";
 import { buildScene } from "../src/render/scene";
@@ -14,6 +15,10 @@ const measure: MeasureText = (text, style) => {
   for (const char of text) width += /[\u2E80-\uFFFF]/.test(char) ? style.fontSize : style.fontSize * 0.6;
   return width;
 };
+
+function roundTripNewMind(document: NewMindDocument): NewMindDocument {
+  return parseNewMindMarkdown(serializeNewMindMarkdown(document));
+}
 
 function contentXMind(rootTopic: Record<string, unknown>): Uint8Array {
   return zipSync(
@@ -306,7 +311,7 @@ describe("XMind 显式样式导入导出", () => {
 
     const imported = importXMind(bytes);
     expect(imported.warnings).toEqual([]);
-    expect(() => validateDocument(imported.document)).not.toThrow();
+    expect(() => roundTripNewMind(imported.document)).not.toThrow();
     expect(imported.document.root.style).toEqual({
       fill: "#AABBCC",
       textColor: "#112233",
@@ -394,7 +399,7 @@ describe("XMind 显式样式导入导出", () => {
       },
     });
     const result = importXMind(bytes);
-    const document = validateDocument(result.document);
+    const document = roundTripNewMind(result.document);
     expect(document.root.style).toBeUndefined();
     const good = document.root.children[0]!;
     expect(good.style).toEqual({

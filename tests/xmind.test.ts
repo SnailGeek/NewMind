@@ -1,6 +1,7 @@
-import { unzipSync, strFromU8 } from "fflate";
+import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { describe, expect, it } from "vitest";
-import { validateDocument, type NewMindDocument } from "../src/model/document";
+import type { NewMindDocument } from "../src/model/document";
+import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
 import { exportXMind, importXMind } from "../src/model/xmind";
 
 function documentWith(overrides: Partial<NewMindDocument> = {}): NewMindDocument {
@@ -31,6 +32,20 @@ function contentOf(bytes: Uint8Array): unknown {
   return JSON.parse(strFromU8(entries["content.json"]!));
 }
 
+function rawXMind(sheets: unknown[]): Uint8Array {
+  return zipSync(
+    {
+      "content.json": strToU8(JSON.stringify(sheets)),
+      "metadata.json": strToU8(JSON.stringify({ activeSheetId: "sheet_import" })),
+    },
+    { level: 0 },
+  );
+}
+
+function roundTripNewMind(document: NewMindDocument): NewMindDocument {
+  return parseNewMindMarkdown(serializeNewMindMarkdown(document));
+}
+
 describe("xmind 导入导出", () => {
   it("writes a zip with XMind 26 sheet content", async () => {
     const bytes = await exportXMind(documentWith());
@@ -50,7 +65,7 @@ describe("xmind 导入导出", () => {
   it("round-trips topics, notes, labels, markers and summaries", async () => {
     const bytes = await exportXMind(documentWith());
     const result = importXMind(bytes);
-    const document = validateDocument(result.document);
+    const document = roundTripNewMind(result.document);
     expect(document.root.text).toBe("中心");
     const branch = document.root.children[0]!;
     expect(branch.text).toBe("分支 A");
@@ -82,6 +97,159 @@ describe("xmind 导入导出", () => {
     expect(imported.sheets).toHaveLength(2);
     expect(imported.activeSheetId).toBe("s2");
     expect(imported.sheets?.map((sheet) => sheet.title)).toEqual(["第一张", "第二张"]);
+  });
+
+  it("preserves sheet-level data when importing a single-sheet file", () => {
+    const bytes = rawXMind([
+      {
+        id: "sheet_import",
+        class: "sheet",
+        title: "导入画布",
+        compactLayoutModeLevel: 2,
+        style: { properties: { "svg:fill": "#F4F1EA" } },
+        rootTopic: {
+          id: "root",
+          class: "topic",
+          title: "中心",
+          structureClass: "org.xmind.ui.map.clockwise",
+          children: {
+            attached: [
+              {
+                id: "a",
+                title: "分支 A",
+                boundaries: [
+                  {
+                    id: "frame",
+                    range: "master",
+                    title: "一组",
+                    style: { properties: { "line-color": "#00AA55" } },
+                  },
+                ],
+              },
+              { id: "b", title: "分支 B" },
+            ],
+            detached: [{ id: "float", title: "浮动主题", position: { x: 140, y: -60 } }],
+          },
+        },
+        relationships: [
+          {
+            id: "rel",
+            end1Id: "a",
+            end2Id: "b",
+            title: "依赖",
+            style: { properties: { "line-color": "#3366CC" } },
+          },
+        ],
+      },
+    ]);
+
+    const result = importXMind(bytes);
+    expect(result.warnings).toEqual([]);
+    const imported = roundTripNewMind(result.document);
+    expect(imported.sheets).toHaveLength(1);
+    const sheet = imported.sheets![0]!;
+    expect(sheet).toMatchObject({
+      id: "sheet_import",
+      title: "导入画布",
+      structure: "mindmap",
+      compact: true,
+      theme: { background: "#F4F1EA" },
+    });
+    expect(sheet.relationships).toEqual([
+      { id: "rel", fromId: "a", toId: "b", text: "依赖", style: { color: "#3366CC" } },
+    ]);
+    expect(sheet.boundaries).toEqual([
+      { id: "frame", topicIds: ["a"], text: "一组", style: { color: "#00AA55" } },
+    ]);
+    expect(sheet.floating).toHaveLength(1);
+    expect(sheet.floating![0]).toMatchObject({
+      id: "float",
+      text: "浮动主题",
+      position: { x: 140, y: -60 },
+    });
+    expect(imported.activeSheetId).toBe("sheet_import");
+    expect(imported.root).toBe(sheet.root);
+  });
+
+  it("ignores missing or non-string relationship line-colors without dropping the relationship", () => {
+    const relationship = (id: string, lineColor: unknown) => ({
+      id,
+      end1Id: "a",
+      end2Id: "b",
+      ...(lineColor === undefined ? {} : { style: { properties: { "line-color": lineColor } } }),
+    });
+    const bytes = rawXMind([
+      {
+        id: "sheet_import",
+        title: "关系线",
+        rootTopic: {
+          id: "root",
+          title: "中心",
+          children: {
+            attached: [
+              { id: "a", title: "分支 A" },
+              { id: "b", title: "分支 B" },
+            ],
+          },
+        },
+        relationships: [
+          relationship("colored", "#3366CC"),
+          relationship("missing-style", undefined),
+          relationship("missing-color", {}),
+          relationship("invalid-color", { value: "#3366CC" }),
+        ],
+      },
+    ]);
+
+    const result = importXMind(bytes);
+    expect(result.warnings).toEqual([]);
+    const sheet = roundTripNewMind(result.document).sheets![0]!;
+    expect(sheet.relationships).toEqual([
+      { id: "colored", fromId: "a", toId: "b", style: { color: "#3366CC" } },
+      { id: "missing-style", fromId: "a", toId: "b" },
+      { id: "missing-color", fromId: "a", toId: "b" },
+      { id: "invalid-color", fromId: "a", toId: "b" },
+    ]);
+  });
+
+  it("round-trips relationships, boundaries and theme through a single-sheet export", async () => {
+    const root = documentWith().root;
+    const bytes = await exportXMind(
+      documentWith({
+        root,
+        sheets: [
+          {
+            id: "s1",
+            title: "单画布",
+            root,
+            relationships: [
+              { id: "rel", fromId: "a", toId: "b", text: "关联", style: { color: "#FF6600" } },
+            ],
+            boundaries: [{ id: "frame", topicIds: ["a"], text: "分组", style: { color: "#22AA88" } }],
+            theme: { background: "#FAFAFA" },
+          },
+        ],
+        activeSheetId: "s1",
+      }),
+    );
+
+    const imported = roundTripNewMind(importXMind(bytes).document);
+    expect(imported.sheets).toHaveLength(1);
+    const sheet = imported.sheets![0]!;
+    expect(sheet.relationships?.[0]).toMatchObject({
+      id: "rel",
+      text: "关联",
+      style: { color: "#FF6600" },
+    });
+    expect(sheet.relationships![0]!.fromId).toBe(sheet.root.children[0]!.id);
+    expect(sheet.relationships![0]!.toId).toBe(sheet.root.children[1]!.id);
+    expect(sheet.boundaries?.[0]).toMatchObject({
+      id: "frame",
+      text: "分组",
+      style: { color: "#22AA88" },
+    });
+    expect(sheet.boundaries![0]!.topicIds).toEqual([sheet.root.children[0]!.id]);
+    expect(sheet.theme?.background).toBe("#FAFAFA");
   });
 
   it("maps exported image resources back through the resource callback", async () => {

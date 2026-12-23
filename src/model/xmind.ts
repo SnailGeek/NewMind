@@ -797,14 +797,13 @@ export function importXMind(
       const toId = textOf(record.end2Id);
       if (!fromId || !toId) continue;
       const properties = asRecord(asRecord(record.style)?.properties);
+      const color = textOf(properties?.["line-color"]);
       relationships.push({
         id: textOf(record.id) || createNodeId(),
         fromId,
         toId,
         ...(textOf(record.title) ? { text: textOf(record.title) } : {}),
-        ...(textOf(properties?.["line-color"])
-          ? { style: { color: textOf(asRecord(record.style)?.properties) } }
-          : {}),
+        ...(color ? { style: { color } } : {}),
       });
     }
     const floating: NewMindNode[] = [];
@@ -853,23 +852,12 @@ export function importXMind(
     }
   }
 
-  if (sheets.length === 1) {
-    const sheet = sheets[0]!;
-    return {
-      document: {
-        version: 2,
-        root: sheet.root,
-        ...(sheet.structure ? { structure: sheet.structure } : {}),
-        ...(sheet.compact ? { compact: true } : {}),
-      },
-      warnings,
-      resources: saved,
-    };
-  }
+  // 单画布也返回显式 sheets，否则只挂在 sheet 上的关系线、外框、浮动主题和主题设置会被丢弃。
+  const active = sheets.find((sheet) => sheet.id === activeSheetId)!;
   return {
     document: {
       version: 2,
-      root: sheets.find((sheet) => sheet.id === activeSheetId)!.root,
+      root: active.root,
       sheets,
       activeSheetId,
     },
