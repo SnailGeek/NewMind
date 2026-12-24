@@ -144,6 +144,25 @@ function parseXMindImportColor(value: unknown): string | undefined {
   return `#${match[1]!.toUpperCase()}`;
 }
 
+type ImportColorField = "fill" | "textColor" | "borderColor";
+const IMPORT_COLOR_ISSUE: Record<ImportColorField, StyleIssueKind> = {
+  fill: "fill-invalid",
+  textColor: "text-invalid",
+  borderColor: "border-color-invalid",
+};
+
+/** 三个主题颜色字段共用同一边界规则：解析成功写规范化六位值，否则记该字段的降级原因。 */
+function importTopicColor(
+  style: TopicStyle,
+  field: ImportColorField,
+  value: unknown,
+  issueKinds: Set<StyleIssueKind>,
+): void {
+  const color = parseXMindImportColor(value);
+  if (color) style[field] = color;
+  else issueKinds.add(IMPORT_COLOR_ISSUE[field]);
+}
+
 function isInheritedStyleValue(value: unknown): boolean {
   return typeof value === "string" && value.trim().toLowerCase() === "inherited";
 }
@@ -244,9 +263,7 @@ function importTopicStyle(
     handled.add("svg:fill");
     const value = properties["svg:fill"];
     if (!fillHasEffect && !isInheritedStyleValue(value)) {
-      const color = parseXMindImportColor(value);
-      if (color) style.fill = color;
-      else issueKinds.add("fill-invalid");
+      importTopicColor(style, "fill", value, issueKinds);
     }
   }
 
@@ -254,9 +271,7 @@ function importTopicStyle(
     handled.add("fo:color");
     const value = properties["fo:color"];
     if (!isInheritedStyleValue(value)) {
-      const color = parseXMindImportColor(value);
-      if (color) style.textColor = color;
-      else issueKinds.add("text-invalid");
+      importTopicColor(style, "textColor", value, issueKinds);
     }
   }
 
@@ -268,9 +283,7 @@ function importTopicStyle(
     handled.add("border-line-color");
     const value = properties["border-line-color"];
     if (!borderHasEffect && !isInheritedStyleValue(value)) {
-      const color = parseXMindImportColor(value);
-      if (color) style.borderColor = color;
-      else issueKinds.add("border-color-invalid");
+      importTopicColor(style, "borderColor", value, issueKinds);
     }
   }
   if ("border-line-width" in properties) {

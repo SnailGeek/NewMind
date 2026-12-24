@@ -5,13 +5,15 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { strToU8, zipSync } from "fflate";
+import { strToU8 } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
 import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
-import { createNode, type NewMindDocument, type TopicStyle } from "../src/model/document";
+import { createNode, type TopicStyle } from "../src/model/document";
 import { exportXMind, importXMind } from "../src/model/xmind";
+import { BRANCH_PALETTE, type ChartLayout } from "../src/layout/layout-chart";
 import { TFile, Notice } from "./support/obsidian-stub";
+import { xmindArchive } from "./support/xmind-fixtures";
 import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
 import type { TFile as ObsidianFile } from "obsidian";
@@ -236,34 +238,7 @@ describe("NewMindView 透明原地编辑框", () => {
   `;
   type EditorInternals = {
     viewport: { x: number; y: number; scale: number };
-    layout: {
-      nodeById: Map<
-        string,
-        {
-          text: string;
-          x: number;
-          y: number;
-          width: number;
-          height: number;
-          fontSize: number;
-          lineHeight: number;
-          fontWeight: number;
-          fontFamily: string;
-          textColor: string;
-          align: "left" | "center" | "right";
-          paddingLeft: number;
-          paddingRight: number;
-          paddingTop: number;
-          centerX: number;
-          centerY: number;
-          shape: "rounded" | "rect" | "ellipse";
-          fill: string;
-          borderColor: string;
-          borderWidth: number;
-          borderEnabled: boolean;
-        }
-      >;
-    };
+    layout: ChartLayout;
     render: () => void;
     store: { execute: (command: unknown) => unknown };
   };
@@ -447,6 +422,44 @@ describe("NewMindView 透明原地编辑框", () => {
       expect(canvasTexts()).not.toContain("中心主题");
     },
   );
+
+  it("没有显式填充的主题沿用默认分支外观，编辑覆盖层透明且文字样式来自解析布局", () => {
+    // 示例的第一条分支没有任何显式 style：填充与文字色来自默认分支色板（色板值由 themes 单测固定）。
+    const defaultBranch = BRANCH_PALETTE[0]!;
+    setViewport();
+    harness.view.containerEl
+      .querySelector('[data-node-id="topic-1"]')!
+      .dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("分支主题");
+    editor.focus();
+
+    const node = internals().layout.nodeById.get("topic-1")!;
+    expect(node.fill).toBe(defaultBranch.branch);
+    expect(node.textColor).toBe(defaultBranch.branchText);
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(getComputedStyle(editor).backgroundImage).toBe("none");
+    expect(getComputedStyle(editor).borderTopStyle).toBe("none");
+    expect(getComputedStyle(editor).boxShadow).toBe("none");
+    expect(editor.style.color).toBe(cssColor(defaultBranch.branchText));
+    expect(editor.style.caretColor).toBe(cssColor(defaultBranch.branchText));
+    expect(editor.style.fontFamily).toBe(node.fontFamily);
+    expect(editor.style.fontSize).toBe(`${node.fontSize}px`);
+    expect(editor.style.fontWeight).toBe(String(node.fontWeight));
+    expect(editor.style.textAlign).toBe(node.align);
+    expect(editor.style.paddingLeft).toBe(`${node.paddingLeft}px`);
+    expect(editor.style.paddingRight).toBe(`${node.paddingRight}px`);
+    expect(editor.style.borderRadius).toBe("16px");
+
+    // 画布继续绘制默认填充与形状；被编辑的分支文字由 textarea 接管，其他分支照常显示。
+    const shape = harness.view.containerEl.querySelector('[data-node-id="topic-1"]')!;
+    expect(shape.tagName.toLowerCase()).toBe("rect");
+    expect(shape.getAttribute("fill")).toBe(defaultBranch.branch);
+    expect(shape.getAttribute("stroke")).toBeNull();
+    expect(shape.getAttribute("rx")).toBe("16");
+    expect(canvasTexts().filter((text) => text === "分支主题")).toHaveLength(3);
+  });
 
   it("空白新主题在输入前就显示真实填充、形状与边框，输入后透明仍保持", () => {
     const root = createNode("", "root");
@@ -1935,14 +1948,19 @@ describe("NewMindView 主题样式检查器", () => {
   });
 });
 
-function xmindArchive(sheets: unknown[]): Uint8Array {
-  return zipSync(
-    {
-      "content.json": strToU8(JSON.stringify(sheets)),
-      "manifest.json": strToU8(JSON.stringify({ "file-entries": { "content.json": {} } })),
-    },
-    { level: 0 },
-  );
+function exportWarningMarkdown(): string {
+  const root = createNode('导出主题 <img src=x onerror="window.__newmindPwned=1">', "root");
+  root.style = {
+    fill: "red",
+    textColor: "blue",
+    borderColor: "green",
+    borderWidth: 13,
+    fontFamily: "serif",
+  } satisfies TopicStyle;
+  const missingImage = createNode("缺图主题", "missing-image");
+  missingImage.image = { src: "missing.png" };
+  root.children.push(missingImage);
+  return serializeNewMindMarkdown({ version: 2, root });
 }
 
 function importWarningFixture(): { bytes: Uint8Array; evilTitle: string } {
@@ -2074,19 +2092,7 @@ describe("NewMindView XMind 互导结果对话框", () => {
     Notice.messages.length = 0;
     document.body.appendChild(harness.view.containerEl);
     const evilTitle = '导出主题 <img src=x onerror="window.__newmindPwned=1">';
-    const root = createNode(evilTitle, "root");
-    root.style = {
-      fill: "red",
-      textColor: "blue",
-      borderColor: "green",
-      borderWidth: 13,
-      fontFamily: "serif",
-    } satisfies TopicStyle;
-    const missingImage = createNode("缺图主题", "missing-image");
-    missingImage.image = { src: "missing.png" };
-    root.children.push(missingImage);
-    const documentWithWarnings: NewMindDocument = { version: 2, root };
-    const markdown = serializeNewMindMarkdown(documentWithWarnings);
+    const markdown = exportWarningMarkdown();
     harness.files.set("逻辑图.md", markdown);
     harness.view.setViewData(markdown, true);
 
@@ -2237,5 +2243,59 @@ describe("NewMindView XMind 互导结果对话框", () => {
     close!.click();
     expect(resultDialog()).toBeNull();
     expect(document.activeElement).toBe(newCanvas);
+  });
+
+  it("成功写入后展示抛错不改写成功结论，也不回滚文件或已打开目标", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const noticePush = vi.spyOn(Notice.messages, "push");
+    let appendSpy: ReturnType<typeof vi.spyOn> | null = null;
+    try {
+      // 导入无警告时结果展示走 Notice；Notice 抛错不能落入“导入失败”并回滚已写入/打开的文件。
+      const clean = xmindArchive([
+        {
+          id: "sheet-clean",
+          class: "sheet",
+          title: "干净画布",
+          rootTopic: { id: "root-clean", title: "中心" },
+        },
+      ]);
+      harness.xmindFiles.set("clean.xmind", clean);
+      noticePush.mockImplementationOnce(() => {
+        throw new Error("Notice 显示失败");
+      });
+      clickToolbar(harness.view, "导入 .xmind");
+      chooseXMindFile("clean.xmind");
+      await vi.waitFor(() => expect(harness.opened).toEqual(["clean.md"]));
+      await settleAsync();
+      expect(harness.files.get("clean.md")).toContain("newmind: true");
+      expect(Notice.messages.some((message) => message.includes("失败"))).toBe(false);
+      expect(Notice.messages).toEqual([]);
+
+      // 导出有警告时结果展示会打开对话框；对话框抛错同样不能让已写入的导出改报失败。
+      Notice.messages.length = 0;
+      const markdown = exportWarningMarkdown();
+      harness.files.set("逻辑图.md", markdown);
+      harness.view.setViewData(markdown, true);
+      const originalAppend = document.body.appendChild.bind(document.body);
+      appendSpy = vi.spyOn(document.body, "appendChild").mockImplementation((node: Node) => {
+        if (node instanceof HTMLElement && node.classList.contains("modal-container")) {
+          throw new Error("结果对话框显示失败");
+        }
+        return originalAppend(node);
+      });
+      clickToolbar(harness.view, "导出 .xmind");
+      await vi.waitFor(() => expect(harness.binaryWrites.has("逻辑图.xmind")).toBe(true));
+      await settleAsync();
+      expect(resultDialog()).toBeNull();
+      expect(Notice.messages).toHaveLength(1);
+      expect(Notice.messages[0]).toContain("已导出 逻辑图.xmind");
+      expect(Notice.messages[0]).not.toContain("失败");
+    } finally {
+      appendSpy?.mockRestore();
+      noticePush.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });

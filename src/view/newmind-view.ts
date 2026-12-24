@@ -63,7 +63,7 @@ import { OutlinerModal } from "./outliner-modal";
 import { PitchModal } from "./pitch-modal";
 import { TextPromptModal } from "./media-modal";
 import { XMindFileModal } from "./xmind-file-modal";
-import { presentInteropResult } from "./interop-result-modal";
+import { presentInteropResult, type InteropResultKind } from "./interop-result-modal";
 import { exportXMind, importXMind } from "../model/xmind";
 import { documentToMarkdown, documentToOpml, markdownToDocument, opmlToDocument } from "../model/outline-formats";
 import { chartToSvg, svgToPng } from "../render/svg-export";
@@ -1398,6 +1398,8 @@ export class NewMindView extends TextFileView {
   }
 
   private async importFromXMind(file: TFile): Promise<void> {
+    let canvasCount = 0;
+    let warnings: readonly string[] = [];
     try {
       const bytes = new Uint8Array(await this.app.vault.adapter.readBinary(file.path));
       const folder = file.parent?.path ?? "";
@@ -1423,25 +1425,24 @@ export class NewMindView extends TextFileView {
         suffix += 1;
       }
       const created = await this.app.vault.create(path, serializeNewMindMarkdown(result.document));
-      const canvasCount = result.document.sheets?.length ?? 1;
+      canvasCount = result.document.sheets?.length ?? 1;
+      warnings = result.warnings;
       await this.app.workspace.getLeaf(false).openFile(created);
-      presentInteropResult(this.app, {
-        kind: "import",
-        summary: `已导入 ${canvasCount} 张画布`,
-        warnings: result.warnings,
-        restoreFocus: () => this.safeFocusTarget(),
-      });
     } catch (error) {
       new Notice(`导入 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
     }
+    // 展示是成功之后的独立反馈：Notice 或对话框抛错不能改写成功结论，也不能回滚已写入/打开的文件。
+    this.notifyInteropResult("import", `已导入 ${canvasCount} 张画布`, warnings);
   }
 
   async exportXMindFile(): Promise<void> {
     const file = this.file;
     const document = this.store?.getState().document;
     if (!file || !document) return;
+    const target = file.path.replace(/\.md$/i, "") + ".xmind";
+    let exportWarnings: string[] = [];
     try {
-      let exportWarnings: string[] = [];
       const bytes = await exportXMind(document, {
         appVersion: "0.1.0",
         onWarnings: (warnings) => {
@@ -1456,16 +1457,25 @@ export class NewMindView extends TextFileView {
           }
         },
       });
-      const target = file.path.replace(/\.md$/i, "") + ".xmind";
       await this.app.vault.adapter.writeBinary(target, bytes.slice().buffer);
+    } catch (error) {
+      new Notice(`导出 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    this.notifyInteropResult("export", `已导出 ${target}`, exportWarnings);
+  }
+
+  /** 统一构造互导结果展示参数；展示失败只记录，不把已完成的操作改报为失败。 */
+  private notifyInteropResult(kind: InteropResultKind, summary: string, warnings: readonly string[]): void {
+    try {
       presentInteropResult(this.app, {
-        kind: "export",
-        summary: `已导出 ${target}`,
-        warnings: exportWarnings,
+        kind,
+        summary,
+        warnings: [...warnings],
         restoreFocus: () => this.safeFocusTarget(),
       });
     } catch (error) {
-      new Notice(`导出 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
+      console.error("NewMind: 展示互导结果失败", error);
     }
   }
 

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import { layoutChart, hitTestLayoutNode, type MeasureText } from "../src/layout/layout-chart";
 import { ChartStore } from "../src/model/chart-store";
@@ -9,6 +9,7 @@ import { resolveTopicStyle } from "../src/model/topic-style";
 import { exportXMind, importXMind } from "../src/model/xmind";
 import { buildScene } from "../src/render/scene";
 import { chartToSvg } from "../src/render/svg-export";
+import { xmindArchive } from "./support/xmind-fixtures";
 
 const measure: MeasureText = (text, style) => {
   let width = 0;
@@ -21,22 +22,14 @@ function roundTripNewMind(document: NewMindDocument): NewMindDocument {
 }
 
 function contentXMind(rootTopic: Record<string, unknown>): Uint8Array {
-  return zipSync(
+  return xmindArchive([
     {
-      "content.json": strToU8(
-        JSON.stringify([
-          {
-            id: "sheet-1",
-            class: "sheet",
-            title: "Sheet",
-            rootTopic,
-          },
-        ]),
-      ),
-      "manifest.json": strToU8(JSON.stringify({ "file-entries": { "content.json": {} } })),
+      id: "sheet-1",
+      class: "sheet",
+      title: "Sheet",
+      rootTopic,
     },
-    { level: 0 },
-  );
+  ]);
 }
 
 function contentOf(bytes: Uint8Array): any {
