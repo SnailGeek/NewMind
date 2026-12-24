@@ -2245,6 +2245,95 @@ describe("NewMindView XMind 互导结果对话框", () => {
     expect(document.activeElement).toBe(newCanvas);
   });
 
+  it("宿主在打开后异步把焦点移到 BODY 或外部元素时，短暂窗口内自动恢复且不抢内部焦点", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const newViewContainer = document.createElement("div");
+    const newCanvas = document.createElement("div");
+    newCanvas.className = "newmind-canvas-wrap";
+    newCanvas.tabIndex = 0;
+    newViewContainer.appendChild(newCanvas);
+    document.body.appendChild(newViewContainer);
+    const external = document.createElement("button");
+    external.type = "button";
+    external.textContent = "外部入口";
+    document.body.appendChild(external);
+    const newLeaf = { view: { containerEl: newViewContainer, file: new TFile("source.md") } };
+    let bodyStolen = false;
+    harness.state.openFileImpl = () => {
+      // 模拟真实 Obsidian：结果对话框打开后，导入的异步收尾把焦点重置到 BODY。
+      window.setTimeout(() => {
+        (document.activeElement as HTMLElement | null)?.blur();
+        bodyStolen = true;
+      }, 0);
+      harness.view.containerEl.remove();
+      harness.state.activeLeaf = newLeaf;
+    };
+    const { bytes } = importWarningFixture();
+    harness.xmindFiles.set("source.xmind", bytes);
+
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("source.xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+    const dialog = resultDialog()!;
+    await vi.waitFor(() => expect(bodyStolen).toBe(true));
+    await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true), { timeout: 1500 });
+
+    // 宿主随后把焦点移到一个外部可聚焦元素，对话框仍应短暂维持键盘焦点。
+    let externalFocused = false;
+    window.setTimeout(() => {
+      external.focus();
+      externalFocused = true;
+    }, 0);
+    await vi.waitFor(() => expect(externalFocused).toBe(true));
+    await vi.waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true), { timeout: 1500 });
+
+    // 焦点本来就在对话框内部时，守护计时器不得无谓抢走用户的 Tab 焦点。
+    const region = dialog.querySelector<HTMLElement>(".newmind-interop-warnings-region")!;
+    region.focus();
+    expect(document.activeElement).toBe(region);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(document.activeElement).toBe(region);
+  });
+
+  it("关闭后停止焦点守护，旧对话框延迟抢焦点也不夺走恢复的新画布焦点", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const newViewContainer = document.createElement("div");
+    const newCanvas = document.createElement("div");
+    newCanvas.className = "newmind-canvas-wrap";
+    newCanvas.tabIndex = 0;
+    newViewContainer.appendChild(newCanvas);
+    document.body.appendChild(newViewContainer);
+    const newLeaf = { view: { containerEl: newViewContainer, file: new TFile("source.md") } };
+    harness.state.openFileImpl = () => {
+      harness.view.containerEl.remove();
+      harness.state.activeLeaf = newLeaf;
+    };
+    const { bytes } = importWarningFixture();
+    harness.xmindFiles.set("source.xmind", bytes);
+
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("source.xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+    const dialog = resultDialog()!;
+    const focusSpy = vi.spyOn(dialog, "focus");
+    const close = Array.from(dialog.querySelectorAll("button")).find((button) => button.textContent === "知道了");
+    close!.click();
+    expect(resultDialog()).toBeNull();
+    expect(document.activeElement).toBe(newCanvas);
+
+    // 若 onClose 没有停掉计时器，接下来几个守护周期会尝试把焦点拉回已关闭的对话框。
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(focusSpy).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(newCanvas);
+
+    // 模拟宿主延迟尝试让旧对话框重新获得焦点；已关闭的对话框不能影响新画布焦点。
+    window.setTimeout(() => dialog.focus(), 5);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(document.activeElement).toBe(newCanvas);
+  });
+
   it("成功写入后展示抛错不改写成功结论，也不回滚文件或已打开目标", async () => {
     Notice.messages.length = 0;
     document.body.appendChild(harness.view.containerEl);

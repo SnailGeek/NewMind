@@ -14,6 +14,10 @@ export type InteropResult = {
 
 let nextDialogId = 0;
 
+/** 打开后的短暂焦点守护窗口：宿主可能在 openFile 收尾时异步把焦点重置到 BODY。 */
+const FOCUS_GUARD_DURATION_MS = 1500;
+const FOCUS_GUARD_POLL_MS = 25;
+
 function titleOf(kind: InteropResultKind): string {
   return `${kind === "import" ? "导入" : "导出"}样式兼容性提示`;
 }
@@ -41,6 +45,8 @@ class InteropResultModal extends Modal {
   private readonly summaryId: string;
   private previousFocus: HTMLElement | null = null;
   private closed = false;
+  private focusGuardTimer: number | null = null;
+  private focusGuardExpiresAt = 0;
 
   constructor(
     app: App,
@@ -96,10 +102,12 @@ class InteropResultModal extends Modal {
 
     document.addEventListener("keydown", this.onKeydown, true);
     this.modalEl.focus({ preventScroll: true });
+    this.startFocusGuard();
   }
 
   onClose(): void {
     document.removeEventListener("keydown", this.onKeydown, true);
+    this.stopFocusGuard();
     if (this.closed) return;
     this.closed = true;
     this.contentEl.empty();
@@ -107,6 +115,38 @@ class InteropResultModal extends Modal {
     // 宿主 Modal.close 可能在 onClose 之后再把焦点还给旧入口；下一拍再校正一次。
     queueMicrotask(() => this.restoreFocus());
   }
+
+  private startFocusGuard(): void {
+    this.stopFocusGuard();
+    this.focusGuardExpiresAt = Date.now() + FOCUS_GUARD_DURATION_MS;
+    this.focusGuardTimer = window.setTimeout(this.recheckFocus, FOCUS_GUARD_POLL_MS);
+  }
+
+  private stopFocusGuard(): void {
+    if (this.focusGuardTimer !== null) {
+      window.clearTimeout(this.focusGuardTimer);
+      this.focusGuardTimer = null;
+    }
+    this.focusGuardExpiresAt = 0;
+  }
+
+  /** 仅在守护窗口内、对话框已打开且焦点确实落在对话框外时补回焦点。 */
+  private readonly recheckFocus = (): void => {
+    this.focusGuardTimer = null;
+    if (this.closed || !this.modalEl.isConnected) {
+      this.focusGuardExpiresAt = 0;
+      return;
+    }
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !this.modalEl.contains(active)) {
+      this.modalEl.focus({ preventScroll: true });
+    }
+    if (Date.now() < this.focusGuardExpiresAt) {
+      this.focusGuardTimer = window.setTimeout(this.recheckFocus, FOCUS_GUARD_POLL_MS);
+    } else {
+      this.focusGuardExpiresAt = 0;
+    }
+  };
 
   private readonly onKeydown = (event: KeyboardEvent): void => {
     if (event.key !== "Escape" || this.closed) return;
