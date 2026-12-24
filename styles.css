@@ -970,3 +970,59 @@
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+
+/* 互导结果：标题、摘要和关闭按钮固定可见，只有警告列表在区域内滚动/换行。 */
+.modal.newmind-interop-result-modal {
+  max-height: min(80vh, 680px);
+  display: flex;
+  flex-direction: column;
+}
+
+.newmind-interop-result-modal .modal-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 12px;
+}
+
+.newmind-interop-result-summary {
+  margin: 0;
+  color: var(--text-normal);
+  flex: none;
+}
+
+.newmind-interop-warnings-region {
+  min-height: 0;
+  max-height: min(45vh, 360px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+}
+
+.newmind-interop-warnings-region:focus-visible {
+  outline: 2px solid var(--interactive-accent);
+  outline-offset: 2px;
+}
+
+.newmind-interop-warning-list {
+  margin: 0;
+  padding-left: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.newmind-interop-warning-item {
+  color: var(--text-normal);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.newmind-interop-result-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex: none;
+}

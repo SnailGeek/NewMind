@@ -5,10 +5,12 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { strToU8, zipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
 import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
-import { createNode } from "../src/model/document";
+import { createNode, type NewMindDocument, type TopicStyle } from "../src/model/document";
+import { exportXMind, importXMind } from "../src/model/xmind";
 import { TFile, Notice } from "./support/obsidian-stub";
 import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
@@ -21,6 +23,9 @@ type Harness = ReturnType<typeof createHarness>;
 function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   const files = new Map<string, string>([["逻辑图.md", diskText]]);
   const backups = new Map<string, string>();
+  const xmindFiles = new Map<string, Uint8Array>();
+  const binaryWrites = new Map<string, Uint8Array>();
+  const opened: string[] = [];
   const writes: string[] = [];
   const notices: string[] = [];
   const file = new TFile("逻辑图.md");
@@ -37,30 +42,58 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
       }
       return files.get(target.path) ?? "";
     },
-    create: async () => file,
+    create: async (targetPath: string, data: string) => {
+      files.set(targetPath, data);
+      return new TFile(targetPath);
+    },
+    createFolder: async () => {},
+    getFiles: () => [file, ...Array.from(xmindFiles.keys(), (path) => new TFile(path))],
     getAbstractFileByPath: () => null,
     adapter: {
-      exists: async (path: string) => backups.has(path),
+      exists: async (path: string) =>
+        backups.has(path) || files.has(path) || xmindFiles.has(path) || binaryWrites.has(path),
       write: async (path: string, data: string) => {
         backups.set(path, data);
+      },
+      readBinary: async (path: string) => {
+        const bytes = xmindFiles.get(path);
+        if (!bytes) throw new Error(`没有这个文件：${path}`);
+        return bytes.slice().buffer;
+      },
+      writeBinary: async (path: string, data: ArrayBuffer) => {
+        if (state.writeBinaryError) throw state.writeBinaryError;
+        binaryWrites.set(path, new Uint8Array(data));
       },
     },
   };
 
   // 真实 Obsidian 里 activeLeaf 会指向正在使用的叶子；替身默认如此，测试可以改 activeLeaf 模拟「切到别的标签页」。
-  const state: { activeLeaf: unknown } = { activeLeaf: null };
+  const state: {
+    activeLeaf: { view?: unknown } | unknown;
+    openFileImpl?: (target: TFile) => void | Promise<void>;
+    writeBinaryError?: Error;
+  } = { activeLeaf: null };
   let view: NewMindView;
   const workspace = {
     on: () => ({ id: "event" }),
     offref: () => {},
     trigger: () => {},
-    getActiveViewOfType: () => (state.activeLeaf === leaf ? view : null),
+    getActiveViewOfType: () => {
+      const active = state.activeLeaf as { view?: unknown } | null;
+      return active?.view ?? null;
+    },
     getLeavesOfType: () => [],
     getMostRecentLeaf: () => null,
     get activeLeaf() {
       return state.activeLeaf;
     },
-    getLeaf: () => ({ setViewState: async () => {} }),
+    getLeaf: () => ({
+      openFile: async (target: TFile) => {
+        opened.push(target.path);
+        await state.openFileImpl?.(target);
+      },
+      setViewState: async () => {},
+    }),
   };
   const app = {
     vault,
@@ -73,7 +106,20 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   state.activeLeaf = leaf;
   view.file = file as unknown as ObsidianFile;
 
-  return { view, app, file, files, backups, writes, notices, leaf, state };
+  return {
+    view,
+    app,
+    file,
+    files,
+    backups,
+    xmindFiles,
+    binaryWrites,
+    opened,
+    writes,
+    notices,
+    leaf,
+    state,
+  };
 }
 
 function documentOf(view: NewMindView) {
@@ -112,6 +158,10 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  for (const dialog of Array.from(document.querySelectorAll<HTMLElement>(".newmind-interop-result-modal"))) {
+    const close = Array.from(dialog.querySelectorAll("button")).find((button) => button.textContent === "知道了");
+    close?.click();
+  }
   harness?.view.unload();
   document.body.replaceChildren();
 });
@@ -1254,5 +1304,310 @@ describe("NewMindView 主题样式检查器", () => {
     expect(card.querySelector<HTMLElement>(".newmind-drag-card-label")!.style.textAlign).toBe("right");
     canvas.dispatchEvent(pointer("pointerup", node.centerX + 30, node.centerY + 20));
     expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+  });
+});
+
+function xmindArchive(sheets: unknown[]): Uint8Array {
+  return zipSync(
+    {
+      "content.json": strToU8(JSON.stringify(sheets)),
+      "manifest.json": strToU8(JSON.stringify({ "file-entries": { "content.json": {} } })),
+    },
+    { level: 0 },
+  );
+}
+
+function importWarningFixture(): { bytes: Uint8Array; evilTitle: string } {
+  const evilTitle = '<img src=x onerror="window.__newmindPwned=1"> & 主题';
+  const sheets = [
+    {
+      id: "sheet-warn",
+      class: "sheet",
+      title: "警告画布",
+      rootTopic: {
+        id: "root-warn",
+        title: "中心主题",
+        children: {
+          attached: [
+            {
+              id: "topic-warn",
+              title: evilTitle,
+              style: {
+                properties: {
+                  "svg:fill": "红色",
+                  "fo:color": "blue",
+                  "border-line-color": "green",
+                  "shape-class": "org.xmind.topicShape.diamond",
+                  "fo:text-align": "justify",
+                  "fo:font-size": "22pt",
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+    { id: "sheet-clean", class: "sheet", title: "干净画布", rootTopic: { id: "root-clean", title: "干净中心" } },
+  ];
+  return { bytes: xmindArchive(sheets), evilTitle };
+}
+
+function resultDialog(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(".newmind-interop-result-modal");
+}
+
+function warningsInDialog(dialog: HTMLElement): string[] {
+  return Array.from(dialog.querySelectorAll(".newmind-interop-warning-list li")).map(
+    (item) => item.textContent ?? "",
+  );
+}
+
+function clickToolbar(view: NewMindView, title: string): void {
+  const button = Array.from(view.containerEl.querySelectorAll<HTMLButtonElement>("button.newmind-tool")).find(
+    (entry) => entry.getAttribute("title") === title,
+  );
+  if (!button) throw new Error(`找不到工具按钮：${title}`);
+  button.click();
+}
+
+function chooseXMindFile(path: string): void {
+  const item = Array.from(document.querySelectorAll<HTMLButtonElement>(".newmind-xmind-item")).find((entry) =>
+    entry.textContent?.includes(path),
+  );
+  if (!item) throw new Error(`找不到 .xmind 候选：${path}`);
+  item.click();
+}
+
+async function settleAsync(): Promise<void> {
+  for (let index = 0; index < 8; index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+describe("NewMindView XMind 互导结果对话框", () => {
+  it("导入超过三条警告时按原顺序完整展示，并仍写入和打开导入文件", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const { bytes, evilTitle } = importWarningFixture();
+    harness.xmindFiles.set("source.xmind", bytes);
+    const producerWarnings = importXMind(bytes).warnings;
+    expect(producerWarnings.length).toBeGreaterThan(4);
+
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("source.xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+
+    const dialog = resultDialog()!;
+    expect(harness.files.get("source.md")).toContain("newmind: true");
+    expect(harness.opened).toEqual(["source.md"]);
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(1);
+
+    const summary = dialog.querySelector(".newmind-interop-result-summary");
+    expect(summary?.textContent).toContain("已导入 2 张画布");
+    expect(summary?.textContent).toContain(`${producerWarnings.length} 条`);
+    const texts = warningsInDialog(dialog);
+    expect(texts).toEqual(producerWarnings);
+    expect(texts[3]).toBeTruthy();
+    expect(texts[4]).toBeTruthy();
+
+    expect(Notice.messages).toHaveLength(1);
+    expect(Notice.messages[0]).toContain("已导入 2 张画布");
+    expect(Notice.messages[0]).toContain(`${producerWarnings.length} 条`);
+    expect(Notice.messages[0]).not.toContain("主题样式降级");
+
+    expect(dialog.textContent).toContain("导入样式兼容性提示");
+    expect(dialog.getAttribute("role")).toBe("dialog");
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    const labelId = dialog.getAttribute("aria-labelledby");
+    expect(labelId).toBeTruthy();
+    expect(document.getElementById(labelId!.split(" ")[0]!)?.textContent).toContain("导入样式兼容性提示");
+    const describedId = dialog.getAttribute("aria-describedby");
+    expect(describedId).toBeTruthy();
+    expect(document.getElementById(describedId!)?.textContent).toContain("已导入 2 张画布");
+
+    const region = dialog.querySelector<HTMLElement>(".newmind-interop-warnings-region");
+    expect(region).not.toBeNull();
+    expect(region!.querySelectorAll("li")).toHaveLength(producerWarnings.length);
+    expect(region!.textContent).toContain("主题样式降级");
+    expect(region!.textContent).not.toContain("已导入 2 张画布");
+    expect(region!.querySelector("button")).toBeNull();
+    expect(summary?.closest(".newmind-interop-warnings-region")).toBeNull();
+    expect(region!.tabIndex).toBe(0);
+    expect(region!.getAttribute("role")).toBe("region");
+
+    expect(region!.textContent).toContain(evilTitle);
+    expect(region!.querySelector("img")).toBeNull();
+    expect(dialog.querySelector("script")).toBeNull();
+    expect((window as unknown as { __newmindPwned?: unknown }).__newmindPwned).toBeUndefined();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("导出超过三条警告时打开同一结果对话框并完整展示，目标文件仍已写入", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const evilTitle = '导出主题 <img src=x onerror="window.__newmindPwned=1">';
+    const root = createNode(evilTitle, "root");
+    root.style = {
+      fill: "red",
+      textColor: "blue",
+      borderColor: "green",
+      borderWidth: 13,
+      fontFamily: "serif",
+    } satisfies TopicStyle;
+    const missingImage = createNode("缺图主题", "missing-image");
+    missingImage.image = { src: "missing.png" };
+    root.children.push(missingImage);
+    const documentWithWarnings: NewMindDocument = { version: 2, root };
+    const markdown = serializeNewMindMarkdown(documentWithWarnings);
+    harness.files.set("逻辑图.md", markdown);
+    harness.view.setViewData(markdown, true);
+
+    const producerWarnings: string[] = [];
+    await exportXMind(parseNewMindMarkdown(markdown), {
+      onWarnings: (warnings) => producerWarnings.push(...warnings),
+    });
+    expect(producerWarnings.length).toBeGreaterThan(4);
+
+    clickToolbar(harness.view, "导出 .xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+    const dialog = resultDialog()!;
+    expect(harness.binaryWrites.has("逻辑图.xmind")).toBe(true);
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(1);
+
+    const summary = dialog.querySelector(".newmind-interop-result-summary");
+    expect(summary?.textContent).toContain("已导出 逻辑图.xmind");
+    expect(summary?.textContent).toContain(`${producerWarnings.length} 条`);
+    const texts = warningsInDialog(dialog);
+    expect(texts).toEqual(producerWarnings);
+    expect(texts[3]).toBeTruthy();
+    expect(texts[4]).toBeTruthy();
+    expect(Notice.messages).toHaveLength(1);
+    expect(Notice.messages[0]).toContain("已导出 逻辑图.xmind");
+    expect(Notice.messages[0]).toContain(`${producerWarnings.length} 条`);
+    expect(Notice.messages[0]).not.toContain("未写入 .xmind");
+
+    const labelId = dialog.getAttribute("aria-labelledby");
+    expect(document.getElementById(labelId!.split(" ")[0]!)?.textContent).toContain("导出样式兼容性提示");
+    const region = dialog.querySelector<HTMLElement>(".newmind-interop-warnings-region");
+    expect(region?.textContent).toContain(evilTitle);
+    expect(region?.querySelector("img")).toBeNull();
+  });
+
+  it("零警告的导入和导出只保留普通成功 Notice，不打开结果对话框", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const clean = xmindArchive([
+      {
+        id: "sheet-clean",
+        class: "sheet",
+        title: "干净画布",
+        rootTopic: {
+          id: "root-clean",
+          title: "中心",
+          children: { attached: [{ id: "child-clean", title: "分支" }] },
+        },
+      },
+    ]);
+    expect(importXMind(clean).warnings).toEqual([]);
+    harness.xmindFiles.set("clean.xmind", clean);
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("clean.xmind");
+    await vi.waitFor(() => expect(harness.opened).toEqual(["clean.md"]));
+    await settleAsync();
+    expect(resultDialog()).toBeNull();
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(0);
+    expect(Notice.messages).toEqual(["已导入 1 张画布"]);
+    expect(harness.files.get("clean.md")).toContain("newmind: true");
+
+    Notice.messages.length = 0;
+    harness.files.set("逻辑图.md", EXAMPLE);
+    harness.view.setViewData(EXAMPLE, true);
+    clickToolbar(harness.view, "导出 .xmind");
+    await vi.waitFor(() => expect(harness.binaryWrites.has("逻辑图.xmind")).toBe(true));
+    await settleAsync();
+    expect(resultDialog()).toBeNull();
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(0);
+    expect(Notice.messages).toEqual(["已导出 逻辑图.xmind"]);
+  });
+
+  it("真正的导入或导出异常只给出原失败 Notice，不显示成功摘要或警告清单", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    harness.xmindFiles.set("broken.xmind", strToU8("这不是一个 zip"));
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("broken.xmind");
+    await vi.waitFor(() => expect(Notice.messages.length).toBe(1));
+    await settleAsync();
+    expect(Notice.messages).toHaveLength(1);
+    expect(Notice.messages[0]).toContain("导入 .xmind 失败");
+    expect(resultDialog()).toBeNull();
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(0);
+    expect(harness.files.has("broken.md")).toBe(false);
+
+    Notice.messages.length = 0;
+    const root = createNode("失败导出", "root-fail");
+    root.style = {
+      fill: "red",
+      textColor: "blue",
+      borderColor: "green",
+      borderWidth: 13,
+      fontFamily: "serif",
+    } satisfies TopicStyle;
+    const markdown = serializeNewMindMarkdown({ version: 2, root });
+    harness.files.set("逻辑图.md", markdown);
+    harness.view.setViewData(markdown, true);
+    harness.state.writeBinaryError = new Error("磁盘已满");
+    clickToolbar(harness.view, "导出 .xmind");
+    await vi.waitFor(() => expect(Notice.messages.length).toBe(1));
+    await settleAsync();
+    expect(Notice.messages).toHaveLength(1);
+    expect(Notice.messages[0]).toContain("导出 .xmind 失败");
+    expect(Notice.messages[0]).toContain("磁盘已满");
+    expect(resultDialog()).toBeNull();
+    expect(document.querySelectorAll(".modal-container")).toHaveLength(0);
+    expect(harness.binaryWrites.has("逻辑图.xmind")).toBe(false);
+  });
+
+  it("导入打开新文件后对话框仍存活，Escape 和“知道了”都关闭并把焦点还给新画布", async () => {
+    Notice.messages.length = 0;
+    document.body.appendChild(harness.view.containerEl);
+    const newViewContainer = document.createElement("div");
+    const newCanvas = document.createElement("div");
+    newCanvas.className = "newmind-canvas-wrap";
+    newCanvas.tabIndex = 0;
+    newViewContainer.appendChild(newCanvas);
+    document.body.appendChild(newViewContainer);
+    const newLeaf = { view: { containerEl: newViewContainer, file: new TFile("source.md") } };
+    harness.state.openFileImpl = () => {
+      // 模拟导入打开新文件：旧视图被卸载，旧画布离开文档。
+      harness.view.containerEl.remove();
+      harness.state.activeLeaf = newLeaf;
+    };
+    const { bytes } = importWarningFixture();
+    harness.xmindFiles.set("source.xmind", bytes);
+
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("source.xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+    const dialog = resultDialog()!;
+    expect(dialog.isConnected).toBe(true);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(dialog.querySelector<HTMLElement>(".newmind-interop-warnings-region")?.tabIndex).toBe(0);
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(resultDialog()).toBeNull();
+    expect(document.activeElement).toBe(newCanvas);
+
+    Notice.messages.length = 0;
+    clickToolbar(harness.view, "导入 .xmind");
+    chooseXMindFile("source.xmind");
+    await vi.waitFor(() => expect(resultDialog()).not.toBeNull());
+    const secondDialog = resultDialog()!;
+    expect(secondDialog.contains(document.activeElement)).toBe(true);
+    const close = Array.from(secondDialog.querySelectorAll("button")).find((button) => button.textContent === "知道了");
+    expect(close).toBeTruthy();
+    close!.click();
+    expect(resultDialog()).toBeNull();
+    expect(document.activeElement).toBe(newCanvas);
   });
 });
