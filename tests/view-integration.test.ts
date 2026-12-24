@@ -21,6 +21,7 @@ type Harness = ReturnType<typeof createHarness>;
 function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   const files = new Map<string, string>([["逻辑图.md", diskText]]);
   const backups = new Map<string, string>();
+  const binaries = new Map<string, Uint8Array>();
   const writes: string[] = [];
   const notices: string[] = [];
   const file = new TFile("逻辑图.md");
@@ -44,6 +45,10 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
       write: async (path: string, data: string) => {
         backups.set(path, data);
       },
+      writeBinary: async (path: string, data: ArrayBuffer) => {
+        binaries.set(path, new Uint8Array(data));
+      },
+      readBinary: async (path: string) => (binaries.get(path) ?? new Uint8Array()).slice().buffer,
     },
   };
 
@@ -73,7 +78,7 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   state.activeLeaf = leaf;
   view.file = file as unknown as ObsidianFile;
 
-  return { view, app, file, files, backups, writes, notices, leaf, state };
+  return { view, app, file, files, backups, binaries, writes, notices, leaf, state };
 }
 
 function documentOf(view: NewMindView) {
@@ -146,6 +151,630 @@ describe("NewMindView 渲染", () => {
     press(window, { key: ")", code: "Digit0", metaKey: true, shiftKey: true });
     expect(scaleOf()).toBeLessThan(100);
     expect(scaleOf()).toBeGreaterThan(0);
+  });
+});
+
+describe("NewMindView 透明原地编辑框", () => {
+  const pluginCss = readFileSync(path.resolve(process.cwd(), "styles.css"), "utf8");
+  // 模拟 Obsidian 默认主题里对普通 textarea 的通用普通态/聚焦态规则：
+  // 浅色输入框背景、边框、外阴影和轮廓。插件的透明规则必须能压过它们。
+  const hostCss = `
+    body {
+      --background-primary: #fafafa;
+      --text-normal: #222222;
+      --text-muted: #666666;
+      --background-modifier-border: #d0d0d0;
+      --background-modifier-border-focus: #7f6df2;
+      --interactive-accent: #7f6df2;
+      --font-interface: sans-serif;
+      --font-ui-smaller: 12px;
+      --font-ui-medium: 14px;
+    }
+    textarea {
+      background-color: #ffffff;
+      background-image: linear-gradient(#f8f8f8, #f8f8f8);
+      border: 1px solid #d0d0d0;
+      box-shadow: 0 0 0 1px #dddddd;
+      outline: 2px solid #00aa00;
+    }
+    textarea:focus {
+      background-color: #ffffff;
+      background-image: linear-gradient(#ffffff, #ffffff);
+      border-color: #7f6df2;
+      box-shadow: 0 0 0 2px #ff0000;
+      outline: 2px solid #ff8800;
+    }
+  `;
+  type EditorInternals = {
+    viewport: { x: number; y: number; scale: number };
+    layout: {
+      nodeById: Map<
+        string,
+        {
+          text: string;
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+          fontSize: number;
+          lineHeight: number;
+          fontWeight: number;
+          fontFamily: string;
+          textColor: string;
+          align: "left" | "center" | "right";
+          paddingLeft: number;
+          paddingRight: number;
+          paddingTop: number;
+          centerX: number;
+          centerY: number;
+          shape: "rounded" | "rect" | "ellipse";
+          fill: string;
+          borderColor: string;
+          borderWidth: number;
+          borderEnabled: boolean;
+        }
+      >;
+    };
+    render: () => void;
+    store: { execute: (command: unknown) => unknown };
+  };
+  const internals = (): EditorInternals => harness.view as unknown as EditorInternals;
+  const setViewport = (viewport = { x: 0, y: 0, scale: 1 }): void => {
+    internals().viewport = viewport;
+    internals().render();
+  };
+  const cssColor = (hex: string): string => {
+    const probe = document.createElement("span");
+    probe.style.color = hex;
+    return probe.style.color;
+  };
+  const canvasTexts = (): Array<string | null> =>
+    Array.from(harness.view.containerEl.querySelectorAll(".newmind-svg text")).map((el) => el.textContent);
+
+  let hostStyle: HTMLStyleElement;
+  let pluginStyle: HTMLStyleElement;
+
+  beforeEach(() => {
+    hostStyle = document.createElement("style");
+    hostStyle.textContent = hostCss;
+    pluginStyle = document.createElement("style");
+    pluginStyle.textContent = pluginCss;
+    document.head.append(hostStyle, pluginStyle);
+    // 真实焦点与 :focus 计算样式需要元素确实在 document 里。
+    document.body.appendChild(harness.view.containerEl);
+  });
+
+  afterEach(() => {
+    hostStyle.remove();
+    pluginStyle.remove();
+  });
+
+  it("普通态与聚焦态透明，画布继续绘制真实主题并隐藏编辑中的节点文字", () => {
+    internals().store.execute({
+      type: "patch-topic",
+      id: "root",
+      patch: {
+        style: {
+          fill: "#112233",
+          textColor: "#FAFAFA",
+          borderColor: "#FF0000",
+          borderWidth: 4,
+          shape: "rounded",
+          align: "center",
+        },
+      },
+    });
+    setViewport();
+
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("中心主题");
+    const node = internals().layout.nodeById.get("root")!;
+
+    const assertTransparent = (): void => {
+      const style = getComputedStyle(editor);
+      expect(style.backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(style.backgroundImage).toBe("none");
+      expect(style.borderTopStyle).toBe("none");
+      expect(style.boxShadow).toBe("none");
+      expect(style.outlineStyle).toBe("none");
+    };
+
+    // 先看普通态，再看聚焦态：宿主的两套通用规则都不能再盖住主题。
+    editor.blur();
+    expect(editor.matches(":focus")).toBe(false);
+    assertTransparent();
+    editor.focus();
+    expect(editor.matches(":focus")).toBe(true);
+    assertTransparent();
+
+    // 编辑文字与光标消费解析后的布局外观。
+    expect(editor.style.color).toBe(cssColor(node.textColor));
+    expect(editor.style.caretColor).toBe(cssColor(node.textColor));
+    expect(editor.style.fontFamily).toBe(node.fontFamily);
+    expect(editor.style.fontSize).toBe(`${node.fontSize}px`);
+    expect(editor.style.lineHeight).toBe(`${node.lineHeight}px`);
+    expect(editor.style.fontWeight).toBe(String(node.fontWeight));
+    expect(editor.style.textAlign).toBe(node.align);
+    expect(editor.style.paddingLeft).toBe(`${node.paddingLeft}px`);
+    expect(editor.style.paddingRight).toBe(`${node.paddingRight}px`);
+    expect(editor.style.paddingTop).toBe(`${(node.height - node.lineHeight) / 2}px`);
+    expect(editor.style.borderRadius).toBe("16px");
+
+    // 节点本体（填充、形状、边框）仍由画布 SVG 绘制，只是目标文字交给 textarea。
+    const shape = harness.view.containerEl.querySelector('[data-node-id="root"]')!;
+    expect(shape.tagName.toLowerCase()).toBe("rect");
+    expect(shape.getAttribute("fill")).toBe("#112233");
+    expect(shape.getAttribute("stroke")).toBe("#FF0000");
+    expect(shape.getAttribute("stroke-width")).toBe("4");
+    expect(shape.getAttribute("rx")).toBe("16");
+    expect(canvasTexts()).not.toContain("中心主题");
+    expect(canvasTexts()).toContain("分支主题");
+  });
+
+  it.each([
+    {
+      name: "浅色圆角",
+      shape: "rounded" as const,
+      fill: "#FFFFFF",
+      textColor: "#222222",
+      borderColor: "#FF8800",
+      borderWidth: 3,
+      align: "left" as const,
+      tag: "rect",
+      rx: "16",
+      borderRadius: "16px",
+    },
+    {
+      name: "深色直角",
+      shape: "rect" as const,
+      fill: "#1A1A1A",
+      textColor: "#F5F5F5",
+      borderColor: "#00AAFF",
+      borderWidth: 2,
+      align: "right" as const,
+      tag: "rect",
+      rx: "0",
+      borderRadius: "0px",
+    },
+    {
+      name: "椭圆",
+      shape: "ellipse" as const,
+      fill: "#336699",
+      textColor: "#FFFFFF",
+      borderColor: "#FFCC00",
+      borderWidth: 5,
+      align: "center" as const,
+      tag: "ellipse",
+      rx: null,
+      borderRadius: "50%",
+    },
+  ])(
+    "编辑 $name 主题时覆盖层透明，文字区域与画布形状一致",
+    (scenario) => {
+      internals().store.execute({
+        type: "patch-topic",
+        id: "root",
+        patch: {
+          style: {
+            fill: scenario.fill,
+            textColor: scenario.textColor,
+            borderColor: scenario.borderColor,
+            borderWidth: scenario.borderWidth,
+            shape: scenario.shape,
+            align: scenario.align,
+          },
+        },
+      });
+      setViewport();
+
+      press(window, { key: " " });
+      const editor = editorOf(harness.view);
+      expect(editor.hidden).toBe(false);
+      editor.focus();
+      expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(getComputedStyle(editor).boxShadow).toBe("none");
+
+      const node = internals().layout.nodeById.get("root")!;
+      expect(editor.style.color).toBe(cssColor(scenario.textColor));
+      expect(editor.style.caretColor).toBe(cssColor(scenario.textColor));
+      expect(editor.style.textAlign).toBe(scenario.align);
+      expect(parseFloat(editor.style.paddingLeft)).toBeCloseTo(node.paddingLeft, 3);
+      expect(parseFloat(editor.style.paddingRight)).toBeCloseTo(node.paddingRight, 3);
+      expect(editor.style.borderRadius).toBe(scenario.borderRadius);
+
+      const shape = harness.view.containerEl.querySelector('[data-node-id="root"]')!;
+      expect(shape.tagName.toLowerCase()).toBe(scenario.tag);
+      expect(shape.getAttribute("fill")).toBe(scenario.fill);
+      expect(shape.getAttribute("stroke")).toBe(scenario.borderColor);
+      expect(shape.getAttribute("stroke-width")).toBe(String(scenario.borderWidth));
+      if (scenario.tag === "ellipse") {
+        expect(parseFloat(shape.getAttribute("rx")!)).toBeCloseTo(node.width / 2, 6);
+        expect(parseFloat(shape.getAttribute("ry")!)).toBeCloseTo(node.height / 2, 6);
+      } else {
+        expect(shape.getAttribute("rx")).toBe(scenario.rx);
+      }
+      expect(canvasTexts()).not.toContain("中心主题");
+    },
+  );
+
+  it("空白新主题在输入前就显示真实填充、形状与边框，输入后透明仍保持", () => {
+    const root = createNode("", "root");
+    root.style = {
+      fill: "#F2B804",
+      textColor: "#111111",
+      borderColor: "#333333",
+      borderWidth: 2,
+      shape: "ellipse",
+    };
+    const blank = serializeNewMindMarkdown({ version: 2, root });
+    harness.files.set("逻辑图.md", blank);
+    harness.view.setViewData(blank, true);
+    setViewport();
+
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("");
+    editor.focus();
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(editor.style.color).toBe(cssColor("#111111"));
+    expect(editor.style.caretColor).toBe(cssColor("#111111"));
+    expect(editor.style.borderRadius).toBe("50%");
+
+    const before = harness.view.containerEl.querySelector('[data-node-id="root"]')!;
+    expect(before.tagName.toLowerCase()).toBe("ellipse");
+    expect(before.getAttribute("fill")).toBe("#F2B804");
+    expect(before.getAttribute("stroke")).toBe("#333333");
+    expect(before.getAttribute("stroke-width")).toBe("2");
+
+    editor.value = "第一个字";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    const after = harness.view.containerEl.querySelector('[data-node-id="root"]')!;
+    expect(after.getAttribute("fill")).toBe("#F2B804");
+    expect(after.getAttribute("stroke")).toBe("#333333");
+
+    press(editor, { key: "Enter" });
+    expect(editor.hidden).toBe(true);
+    expect(documentOf(harness.view).root.text).toBe("第一个字");
+    expect(documentOf(harness.view).root.style).toEqual({
+      fill: "#F2B804",
+      textColor: "#111111",
+      borderColor: "#333333",
+      borderWidth: 2,
+      shape: "ellipse",
+    });
+    expect(canvasTexts()).toContain("第一个字");
+  });
+
+  it("缩放、平移、多行增长和重绘后，覆盖层仍透明且与主题对齐", () => {
+    internals().store.execute({
+      type: "patch-topic",
+      id: "root",
+      patch: {
+        style: {
+          fill: "#223344",
+          textColor: "#FFFFFF",
+          borderColor: "#FFCC00",
+          borderWidth: 3,
+          shape: "rounded",
+          align: "left",
+        },
+      },
+    });
+    setViewport();
+    press(window, { key: "=", metaKey: true });
+    expect(internals().viewport.scale).toBeGreaterThan(1);
+
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    const node = internals().layout.nodeById.get("root")!;
+    const firstViewport = internals().viewport;
+    expect(editor.hidden).toBe(false);
+    editor.focus();
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(getComputedStyle(editor).boxShadow).toBe("none");
+    const expectClose = (actual: string, expected: number): void => {
+      expect(parseFloat(actual)).toBeCloseTo(expected, 3);
+    };
+    expectClose(editor.style.left, node.x * firstViewport.scale + firstViewport.x);
+    expectClose(editor.style.top, node.y * firstViewport.scale + firstViewport.y);
+    expectClose(editor.style.width, node.width * firstViewport.scale);
+    expectClose(editor.style.fontSize, node.fontSize * firstViewport.scale);
+    expectClose(editor.style.lineHeight, node.lineHeight * firstViewport.scale);
+
+    const beforeHeight = parseFloat(editor.style.height);
+    editor.value = "第一行\n第二行\n第三行\n第四行";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(parseFloat(editor.style.height)).toBeGreaterThan(beforeHeight);
+    expectClose(editor.style.width, node.width * firstViewport.scale);
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+
+    // 编辑中画布平移/重绘（例如外部布局变化）后，覆盖层仍贴着主题并消费最新布局。
+    internals().viewport = { scale: 1.5, x: 37, y: -21 };
+    internals().render();
+    const viewport = internals().viewport;
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("第一行\n第二行\n第三行\n第四行");
+    expectClose(editor.style.left, node.x * viewport.scale + viewport.x);
+    expectClose(editor.style.top, node.y * viewport.scale + viewport.y);
+    expectClose(editor.style.width, node.width * viewport.scale);
+    expectClose(editor.style.fontSize, node.fontSize * viewport.scale);
+    expectClose(editor.style.lineHeight, node.lineHeight * viewport.scale);
+    expectClose(editor.style.borderRadius, 16 * viewport.scale);
+    expect(parseFloat(editor.style.height)).toBeGreaterThan(beforeHeight);
+    expect(getComputedStyle(editor).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    expect(canvasTexts()).not.toContain("第一行");
+    expect(harness.view.containerEl.querySelector('[data-node-id="root"]')?.getAttribute("fill")).toBe("#223344");
+
+    press(editor, { key: "Enter" });
+    expect(editor.hidden).toBe(true);
+    expect(documentOf(harness.view).root.text).toBe("第一行\n第二行\n第三行\n第四行");
+    expect(documentOf(harness.view).root.style).toEqual({
+      fill: "#223344",
+      textColor: "#FFFFFF",
+      borderColor: "#FFCC00",
+      borderWidth: 3,
+      shape: "rounded",
+      align: "left",
+    });
+    expect(canvasTexts()).toContain("第一行");
+  });
+
+  it("提交、取消、空白文本与撤销重做保持原语义，且编辑不写入样式历史", () => {
+    const explicitStyle = {
+      fill: "#123456",
+      textColor: "#FEDCBA",
+      borderColor: "#00FF00",
+      borderWidth: 3,
+      shape: "rect" as const,
+      align: "right" as const,
+    };
+    internals().store.execute({
+      type: "patch-topic",
+      id: "root",
+      patch: { style: explicitStyle },
+    });
+    setViewport();
+    const before = harness.view.getViewData();
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+
+    press(window, { key: " " });
+    let editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(harness.view.getViewData()).toBe(before);
+    editor.value = "不该保存";
+    press(editor, { key: "Escape" });
+    expect(editor.hidden).toBe(true);
+    expect(harness.view.getViewData()).toBe(before);
+    expect(document.activeElement).toBe(canvas);
+    expect(canvasTexts()).toContain("中心主题");
+    expect(canvasTexts()).not.toContain("不该保存");
+
+    // 空白文本仍视为没有修改，不新增撤销步骤。
+    press(window, { key: " " });
+    editor = editorOf(harness.view);
+    editor.value = "   ";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
+    expect(editor.hidden).toBe(true);
+    expect(harness.view.getViewData()).toBe(before);
+    expect(canvasTexts()).toContain("中心主题");
+
+    press(window, { key: " " });
+    editor = editorOf(harness.view);
+    editor.value = "提交后的文字";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    press(editor, { key: "Enter" });
+    expect(editor.hidden).toBe(true);
+    expect(document.activeElement).toBe(canvas);
+    expect(documentOf(harness.view).root.text).toBe("提交后的文字");
+    expect(documentOf(harness.view).root.style).toEqual(explicitStyle);
+    expect(canvasTexts()).toContain("提交后的文字");
+
+    // 文本修改只占一条历史：一次撤销就回到编辑前，样式覆盖不会被撤销或重写。
+    press(window, { key: "z", metaKey: true });
+    expect(documentOf(harness.view).root.text).toBe("中心主题");
+    expect(documentOf(harness.view).root.style).toEqual(explicitStyle);
+    expect(harness.view.getViewData()).toBe(before);
+    press(window, { key: "z", metaKey: true, shiftKey: true });
+    expect(documentOf(harness.view).root.text).toBe("提交后的文字");
+    expect(documentOf(harness.view).root.style).toEqual(explicitStyle);
+  });
+
+  it("透明规则不泄露到备注、查找、大纲、属性面板和其他 textarea", () => {
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    const bareInCanvas = document.createElement("textarea");
+    bareInCanvas.className = "unrelated-textarea";
+    canvas.appendChild(bareInCanvas);
+    const bareInBody = document.createElement("textarea");
+    document.body.appendChild(bareInBody);
+    for (const bare of [bareInCanvas, bareInBody]) {
+      bare.focus();
+      const style = getComputedStyle(bare);
+      expect(style.backgroundColor).toBe("rgb(255, 255, 255)");
+      expect(style.borderTopStyle).toBe("solid");
+      expect(style.boxShadow).not.toBe("none");
+    }
+
+    const inspectorInput = canvas.querySelector(".newmind-inspector-input") as HTMLInputElement;
+    inspectorInput.focus();
+    expect(getComputedStyle(inspectorInput).backgroundColor).toBe("rgb(16, 16, 16)");
+    expect(getComputedStyle(inspectorInput).borderTopStyle).toBe("solid");
+
+    harness.view.openFind();
+    const findInput = canvas.querySelector(".newmind-find-input") as HTMLInputElement;
+    findInput.focus();
+    expect(getComputedStyle(findInput).backgroundColor).toBe("rgb(26, 26, 26)");
+    expect(getComputedStyle(findInput).borderTopStyle).toBe("solid");
+    const findBar = canvas.querySelector(".newmind-find-bar") as HTMLElement;
+    findBar.hidden = true;
+
+    harness.view.openNote();
+    const noteInput = document.querySelector(".newmind-note-modal textarea.newmind-note-input") as HTMLTextAreaElement;
+    expect(noteInput).not.toBeNull();
+    noteInput.focus();
+    expect(getComputedStyle(noteInput).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(getComputedStyle(noteInput).borderTopStyle).toBe("solid");
+    Array.from(document.querySelectorAll(".newmind-note-modal button"))
+      .find((button) => button.textContent === "取消")!
+      .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+
+    harness.view.openOutliner();
+    const outlinerInput = document.querySelector(".newmind-outliner-input") as HTMLInputElement;
+    expect(outlinerInput).not.toBeNull();
+    outlinerInput.focus();
+    expect(getComputedStyle(outlinerInput).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
+    expect(getComputedStyle(outlinerInput).borderTopStyle).toBe("solid");
+    document.querySelectorAll(".modal-container").forEach((modal) => modal.remove());
+  });
+
+  it("选中 halo、跟手卡透明度和落点胶囊保持原有样式", () => {
+    setViewport();
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    Object.defineProperty(canvas, "setPointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "releasePointerCapture", { value: () => {} });
+    Object.defineProperty(canvas, "hasPointerCapture", { value: () => false });
+    const halo = Array.from(harness.view.containerEl.querySelectorAll("rect")).filter(
+      (el) => el.getAttribute("stroke") === "#FFFFFF" && el.getAttribute("stroke-width") === "2",
+    );
+    expect(halo.length).toBeGreaterThan(0);
+
+    const pointer = (type: string, x: number, y: number): MouseEvent => {
+      const event = new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      return event;
+    };
+    const source = internals().layout.nodeById.get("topic-3")!;
+    const target = internals().layout.nodeById.get("topic-1")!;
+    const sourceEl = nodes(harness.view).find((el) => el.getAttribute("data-node-id") === "topic-3")!;
+    sourceEl.dispatchEvent(pointer("pointerdown", source.centerX, source.centerY));
+    canvas.dispatchEvent(pointer("pointermove", target.centerX, target.y + 6));
+    const card = canvas.querySelector(".newmind-drag-card") as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(getComputedStyle(card).opacity).toBe("0.7");
+    expect(getComputedStyle(card).borderTopStyle).toBe("none");
+    expect(canvas.querySelector(".newmind-drop-slot")?.getAttribute("stroke")).toBe("#2EBDFF");
+    expect(canvas.querySelectorAll(".newmind-drop-pill")).toHaveLength(1);
+    canvas.dispatchEvent(pointer("pointerup", target.centerX, target.y + 6));
+    expect(canvas.querySelector(".newmind-drag-card")).toBeNull();
+  });
+
+  it("编辑中导出 SVG、PNG 与打印仍使用真实主题，且不包含编辑覆盖层或编辑器 UI", async () => {
+    internals().store.execute({
+      type: "patch-topic",
+      id: "root",
+      patch: {
+        style: {
+          fill: "#112233",
+          textColor: "#FAFAFA",
+          borderColor: "#FF0000",
+          borderWidth: 4,
+          shape: "ellipse",
+          align: "right",
+        },
+      },
+    });
+    setViewport();
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    editor.value = "编辑中的草稿";
+    editor.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(editor.hidden).toBe(false);
+    expect(canvasTexts()).not.toContain("中心主题");
+
+    const assertStaticMarkup = (markup: string): void => {
+      expect(markup).toContain("中心主题");
+      expect(markup).not.toContain("编辑中的草稿");
+      expect(markup).not.toContain("newmind-node-editor");
+      expect(markup).not.toContain("textarea");
+      const host = document.createElement("div");
+      host.innerHTML = markup;
+      const shape = host.querySelector('[data-node-id="root"]')!;
+      expect(shape.tagName.toLowerCase()).toBe("ellipse");
+      expect(shape.getAttribute("fill")).toBe("#112233");
+      expect(shape.getAttribute("stroke")).toBe("#FF0000");
+      expect(shape.getAttribute("stroke-width")).toBe("4");
+      const rendered = host.querySelector("text")!;
+      expect(rendered.getAttribute("fill")).toBe("#FAFAFA");
+      expect(rendered.getAttribute("text-anchor")).toBe("end");
+    };
+
+    await harness.view.exportSvgFile();
+    const svgMarkup = harness.backups.get("逻辑图.svg")!;
+    expect(svgMarkup).toBeTruthy();
+    assertStaticMarkup(svgMarkup);
+
+    const proto = HTMLCanvasElement.prototype;
+    const originalGetContext = Object.getOwnPropertyDescriptor(proto, "getContext");
+    const originalToBlob = Object.getOwnPropertyDescriptor(proto, "toBlob");
+    const url = URL as unknown as Record<string, unknown>;
+    const originalCreateObjectURL = url.createObjectURL;
+    const originalRevokeObjectURL = url.revokeObjectURL;
+    let lastBlob: Blob | null = null;
+    let pngMarkup = "";
+    url.createObjectURL = (blob: Blob) => {
+      lastBlob = blob;
+      return "blob:newmind-test";
+    };
+    url.revokeObjectURL = () => {};
+    vi.stubGlobal(
+      "Image",
+      class {
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        set src(_value: string) {
+          const blob = lastBlob;
+          void (async () => {
+            pngMarkup = blob ? await blob.text() : "";
+            this.onload?.();
+          })();
+        }
+      },
+    );
+    Object.defineProperty(proto, "getContext", {
+      configurable: true,
+      value: () => ({ scale() {}, drawImage() {} }),
+    });
+    Object.defineProperty(proto, "toBlob", {
+      configurable: true,
+      value: (callback: BlobCallback) =>
+        callback(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" })),
+    });
+    try {
+      await harness.view.exportPngFile();
+    } finally {
+      vi.unstubAllGlobals();
+      if (originalGetContext) Object.defineProperty(proto, "getContext", originalGetContext);
+      else delete (proto as unknown as Record<string, unknown>).getContext;
+      if (originalToBlob) Object.defineProperty(proto, "toBlob", originalToBlob);
+      else delete (proto as unknown as Record<string, unknown>).toBlob;
+      if (originalCreateObjectURL === undefined) delete url.createObjectURL;
+      else url.createObjectURL = originalCreateObjectURL;
+      if (originalRevokeObjectURL === undefined) delete url.revokeObjectURL;
+      else url.revokeObjectURL = originalRevokeObjectURL;
+    }
+    expect(harness.binaries.get("逻辑图.png")).toEqual(new Uint8Array([137, 80, 78, 71]));
+    assertStaticMarkup(pngMarkup);
+
+    const printed: string[] = [];
+    const fakeWindow = {
+      document: { write: (html: string) => printed.push(html), close: () => {} },
+      focus: () => {},
+      print: () => {},
+    };
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(fakeWindow as unknown as Window);
+    const timerSpy = vi.spyOn(window, "setTimeout").mockImplementation((() => 0) as unknown as typeof setTimeout);
+    try {
+      harness.view.printChart();
+    } finally {
+      openSpy.mockRestore();
+      timerSpy.mockRestore();
+    }
+    expect(printed).toHaveLength(1);
+    assertStaticMarkup(printed[0]!.replace(/^[\s\S]*<body>/u, "").replace(/<\/body>[\s\S]*$/u, ""));
   });
 });
 
