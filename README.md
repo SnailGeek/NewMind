@@ -170,8 +170,8 @@ npm run preview # 重新生成 docs/preview/preview.png（浏览器渲染示例�
 
 ## 验证状态
 
-- `npm run build`（`tsc --noEmit --skipLibCheck` + esbuild）：通过；产物写入改成「先写临时文件再原子替换」，绕过 Windows 上安全软件对 esbuild 覆盖已有 `main.js` 的拦截；`main.js` 204.8kb
-- `npm test`：16 个测试文件、222 项通过（文档模型 v2 校验 12、文件格式 12、主题骨架 5、图表命令与撤销 29、布局与场景 25、拖拽落点/预览 12、富文本 5、主题样式 10、大纲/演示 8、`.xmind` 转换 5、SVG 导出 1、jsdom 视图集成 58、插件入口 17、快捷键表 23）
+- `npm run build`（`tsc --noEmit --skipLibCheck` + esbuild）：通过；产物写入改成「先写临时文件再原子替换」，绕过 Windows 上安全软件对 esbuild 覆盖已有 `main.js` 的拦截；`main.js` 208.5kb
+- `npm test`：16 个测试文件、257 项通过（文档模型 v2 校验 12、文件格式 12、主题骨架 5、图表命令与撤销 34、布局与场景 25、拖拽落点/预览 12、富文本 5、主题样式 16、大纲/演示 8、`.xmind` 转换 10、SVG 导出 1、jsdom 视图集成 77、插件入口 17、快捷键表 23）
   - 其中视图集成的 10 项与快捷键表的 23 项覆盖 Windows 键位：`Ctrl+/` 折叠、`Ctrl+Shift+/` 全折叠、`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`、`Ctrl+Enter`、`Ctrl+0` / `Ctrl+Shift+0`、`Ctrl+=` / `Ctrl+-`、`Ctrl+R`、`Ctrl+Alt+N` 与 `F2`、`Alt+↑` / `Alt+↓`，以及「Win 键组合不抢」「tooltip 显示 = 真实按键」
 - `npm run smoke`：构建产物可加载，注册 1 个视图、32 条命令、1 个 ribbon、4 个事件
 - 与参考图的 1:1 像素比对（`docs/preview/preview-1x.png`，同文案样例 `docs/examples/style-parity.newmind.md`）：

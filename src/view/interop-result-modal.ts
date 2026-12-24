@@ -12,8 +12,6 @@ export type InteropResult = {
   restoreFocus?: () => HTMLElement | null;
 };
 
-type ResultDialogOptions = InteropResult & { warnings: string[] };
-
 let nextDialogId = 0;
 
 function titleOf(kind: InteropResultKind): string {
@@ -26,13 +24,14 @@ function summaryOf(result: InteropResult): string {
 
 /** 零警告沿用普通成功 Notice；有警告时给出简短成功状态并打开完整结果对话框。 */
 export function presentInteropResult(app: App, result: InteropResult): void {
-  const warnings = [...result.warnings];
-  if (warnings.length === 0) {
-    new Notice(result.summary);
+  // 展示前一次性快照警告列表：Notice 与对话框读到同一份内容，不受调用方后续改写影响。
+  const snapshot: InteropResult = { ...result, warnings: [...result.warnings] };
+  if (snapshot.warnings.length === 0) {
+    new Notice(snapshot.summary);
     return;
   }
-  new Notice(summaryOf({ ...result, warnings }));
-  new InteropResultModal(app, { ...result, warnings }).open();
+  new Notice(summaryOf(snapshot));
+  new InteropResultModal(app, snapshot).open();
 }
 
 class InteropResultModal extends Modal {
@@ -45,7 +44,7 @@ class InteropResultModal extends Modal {
 
   constructor(
     app: App,
-    private readonly result: ResultDialogOptions,
+    private readonly result: InteropResult,
   ) {
     super(app);
     this.titleText = titleOf(result.kind);

@@ -1,8 +1,9 @@
-import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { strFromU8, unzipSync } from "fflate";
 import { describe, expect, it } from "vitest";
 import type { NewMindDocument } from "../src/model/document";
 import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
 import { exportXMind, importXMind } from "../src/model/xmind";
+import { xmindArchive } from "./support/xmind-fixtures";
 
 function documentWith(overrides: Partial<NewMindDocument> = {}): NewMindDocument {
   return {
@@ -30,16 +31,6 @@ function documentWith(overrides: Partial<NewMindDocument> = {}): NewMindDocument
 function contentOf(bytes: Uint8Array): unknown {
   const entries = unzipSync(bytes);
   return JSON.parse(strFromU8(entries["content.json"]!));
-}
-
-function rawXMind(sheets: unknown[]): Uint8Array {
-  return zipSync(
-    {
-      "content.json": strToU8(JSON.stringify(sheets)),
-      "metadata.json": strToU8(JSON.stringify({ activeSheetId: "sheet_import" })),
-    },
-    { level: 0 },
-  );
 }
 
 function roundTripNewMind(document: NewMindDocument): NewMindDocument {
@@ -100,7 +91,7 @@ describe("xmind 导入导出", () => {
   });
 
   it("preserves sheet-level data when importing a single-sheet file", () => {
-    const bytes = rawXMind([
+    const bytes = xmindArchive([
       {
         id: "sheet_import",
         class: "sheet",
@@ -172,7 +163,7 @@ describe("xmind 导入导出", () => {
   });
 
   it("单 Sheet 的关系线、外框、浮动主题与主题设置原生八位颜色修复可同时保留", () => {
-    const bytes = rawXMind([
+    const bytes = xmindArchive([
       {
         id: "sheet_import",
         class: "sheet",
@@ -263,7 +254,7 @@ describe("xmind 导入导出", () => {
   });
 
   it("多 Sheet 导入保持返回结构、活动画布与全部画布，并逐字段处理八位颜色", () => {
-    const bytes = rawXMind([
+    const bytes = xmindArchive([
       {
         id: "sheet_import",
         title: "第一张",
@@ -321,7 +312,7 @@ describe("xmind 导入导出", () => {
       end2Id: "b",
       ...(lineColor === undefined ? {} : { style: { properties: { "line-color": lineColor } } }),
     });
-    const bytes = rawXMind([
+    const bytes = xmindArchive([
       {
         id: "sheet_import",
         title: "关系线",
