@@ -39,7 +39,8 @@ type StyleIssueKind =
   | "align-invalid"
   | "other-style";
 
-const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const SIX_DIGIT_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+const XMIND_IMPORT_COLOR_PATTERN = /^#([0-9a-fA-F]{6})([0-9a-fA-F]{2})?$/;
 const SHAPE_CLASS_BY_STYLE: Record<string, string | undefined> = {
   rounded: "org.xmind.topicShape.roundedRect",
   rect: "org.xmind.topicShape.rect",
@@ -130,7 +131,17 @@ class TopicStyleIssueCollector {
 }
 
 function isOpaqueHexColor(value: unknown): value is string {
-  return typeof value === "string" && COLOR_PATTERN.test(value);
+  return typeof value === "string" && value.length === 7 && SIX_DIGIT_COLOR_PATTERN.test(value);
+}
+
+/** XMind 会给完全不透明的颜色写出 #RRGGBBAA；只有 alpha 为 FF 时可无损降为模型使用的六位颜色。 */
+function parseXMindImportColor(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const match = XMIND_IMPORT_COLOR_PATTERN.exec(value);
+  if (!match || match[0].length !== value.length) return undefined;
+  const alpha = match[2];
+  if (alpha !== undefined && alpha.toLowerCase() !== "ff") return undefined;
+  return `#${match[1]!.toUpperCase()}`;
 }
 
 function isInheritedStyleValue(value: unknown): boolean {
@@ -233,7 +244,8 @@ function importTopicStyle(
     handled.add("svg:fill");
     const value = properties["svg:fill"];
     if (!fillHasEffect && !isInheritedStyleValue(value)) {
-      if (isOpaqueHexColor(value)) style.fill = value.toUpperCase();
+      const color = parseXMindImportColor(value);
+      if (color) style.fill = color;
       else issueKinds.add("fill-invalid");
     }
   }
@@ -242,7 +254,8 @@ function importTopicStyle(
     handled.add("fo:color");
     const value = properties["fo:color"];
     if (!isInheritedStyleValue(value)) {
-      if (isOpaqueHexColor(value)) style.textColor = value.toUpperCase();
+      const color = parseXMindImportColor(value);
+      if (color) style.textColor = color;
       else issueKinds.add("text-invalid");
     }
   }
@@ -255,7 +268,8 @@ function importTopicStyle(
     handled.add("border-line-color");
     const value = properties["border-line-color"];
     if (!borderHasEffect && !isInheritedStyleValue(value)) {
-      if (isOpaqueHexColor(value)) style.borderColor = value.toUpperCase();
+      const color = parseXMindImportColor(value);
+      if (color) style.borderColor = color;
       else issueKinds.add("border-color-invalid");
     }
   }

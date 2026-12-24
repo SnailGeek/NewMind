@@ -171,6 +171,149 @@ describe("xmind 导入导出", () => {
     expect(imported.root).toBe(sheet.root);
   });
 
+  it("单 Sheet 的关系线、外框、浮动主题与主题设置原生八位颜色修复可同时保留", () => {
+    const bytes = rawXMind([
+      {
+        id: "sheet_import",
+        class: "sheet",
+        title: "导入画布",
+        compactLayoutModeLevel: 2,
+        style: { properties: { "svg:fill": "#F4F1EA" } },
+        rootTopic: {
+          id: "root",
+          class: "topic",
+          title: "中心",
+          structureClass: "org.xmind.ui.map.clockwise",
+          children: {
+            attached: [
+              {
+                id: "a",
+                title: "分支 A",
+                style: {
+                  properties: {
+                    "svg:fill": "#ffd966FF",
+                    "fo:color": "#112233ff",
+                    "border-line-color": "#AABBCCff",
+                    "border-line-width": "5pt",
+                    "shape-class": "org.xmind.topicShape.roundedRect",
+                    "fo:text-align": "left",
+                  },
+                },
+                boundaries: [
+                  {
+                    id: "frame",
+                    range: "master",
+                    title: "一组",
+                    style: { properties: { "line-color": "#00AA55" } },
+                  },
+                ],
+              },
+              { id: "b", title: "分支 B" },
+            ],
+            detached: [{ id: "float", title: "浮动主题", position: { x: 140, y: -60 } }],
+          },
+        },
+        relationships: [
+          {
+            id: "rel",
+            end1Id: "a",
+            end2Id: "b",
+            title: "依赖",
+            style: { properties: { "line-color": "#3366CC" } },
+          },
+        ],
+      },
+    ]);
+
+    const result = importXMind(bytes);
+    expect(result.warnings).toEqual([]);
+    const imported = roundTripNewMind(result.document);
+    expect(imported.sheets).toHaveLength(1);
+    const sheet = imported.sheets![0]!;
+    expect(sheet).toMatchObject({
+      id: "sheet_import",
+      title: "导入画布",
+      structure: "mindmap",
+      compact: true,
+      theme: { background: "#F4F1EA" },
+    });
+    expect(sheet.relationships).toEqual([
+      { id: "rel", fromId: "a", toId: "b", text: "依赖", style: { color: "#3366CC" } },
+    ]);
+    expect(sheet.boundaries).toEqual([
+      { id: "frame", topicIds: ["a"], text: "一组", style: { color: "#00AA55" } },
+    ]);
+    expect(sheet.floating).toHaveLength(1);
+    expect(sheet.floating![0]).toMatchObject({
+      id: "float",
+      text: "浮动主题",
+      position: { x: 140, y: -60 },
+    });
+    expect(sheet.root.children[0]!.style).toEqual({
+      fill: "#FFD966",
+      textColor: "#112233",
+      borderColor: "#AABBCC",
+      borderWidth: 5,
+      shape: "rounded",
+      align: "left",
+    });
+    expect(imported.activeSheetId).toBe("sheet_import");
+    expect(imported.root).toBe(sheet.root);
+    expect(serializeNewMindMarkdown(result.document)).not.toMatch(/#[0-9a-fA-F]{8}/);
+  });
+
+  it("多 Sheet 导入保持返回结构、活动画布与全部画布，并逐字段处理八位颜色", () => {
+    const bytes = rawXMind([
+      {
+        id: "sheet_import",
+        title: "第一张",
+        rootTopic: {
+          id: "r1",
+          title: "一",
+          children: {
+            attached: [
+              {
+                id: "a",
+                title: "半透明",
+                style: { properties: { "svg:fill": "#aabbcc00" } },
+              },
+            ],
+          },
+        },
+      },
+      {
+        id: "s2",
+        title: "第二张",
+        rootTopic: {
+          id: "r2",
+          title: "二",
+          children: {
+            attached: [
+              {
+                id: "b",
+                title: "不透明",
+                style: { properties: { "svg:fill": "#aabbccFF", "fo:color": "#112233ff" } },
+              },
+            ],
+          },
+        },
+      },
+    ]);
+
+    const result = importXMind(bytes);
+    expect(result.document.sheets).toHaveLength(2);
+    const imported = roundTripNewMind(result.document);
+    expect(imported.sheets?.map((sheet) => sheet.title)).toEqual(["第一张", "第二张"]);
+    expect(imported.activeSheetId).toBe("sheet_import");
+    expect(imported.sheets![0]!.root.children[0]!.style).toBeUndefined();
+    expect(imported.sheets![1]!.root.children[0]!.style).toEqual({
+      fill: "#AABBCC",
+      textColor: "#112233",
+    });
+    expect(result.warnings.join("\n")).toContain("「半透明」");
+    expect(result.warnings.join("\n")).toContain("填充不是不透明纯色");
+  });
+
   it("ignores missing or non-string relationship line-colors without dropping the relationship", () => {
     const relationship = (id: string, lineColor: unknown) => ({
       id,
