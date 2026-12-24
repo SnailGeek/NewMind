@@ -63,6 +63,7 @@ import { OutlinerModal } from "./outliner-modal";
 import { PitchModal } from "./pitch-modal";
 import { TextPromptModal } from "./media-modal";
 import { XMindFileModal } from "./xmind-file-modal";
+import { presentInteropResult } from "./interop-result-modal";
 import { exportXMind, importXMind } from "../model/xmind";
 import { documentToMarkdown, documentToOpml, markdownToDocument, opmlToDocument } from "../model/outline-formats";
 import { chartToSvg, svgToPng } from "../render/svg-export";
@@ -1422,9 +1423,14 @@ export class NewMindView extends TextFileView {
         suffix += 1;
       }
       const created = await this.app.vault.create(path, serializeNewMindMarkdown(result.document));
-      const warning = result.warnings.length > 0 ? `；${result.warnings.slice(0, 3).join("；")}` : "";
-      new Notice(`已导入 ${result.document.sheets?.length ?? 1} 张画布${warning}`);
+      const canvasCount = result.document.sheets?.length ?? 1;
       await this.app.workspace.getLeaf(false).openFile(created);
+      presentInteropResult(this.app, {
+        kind: "import",
+        summary: `已导入 ${canvasCount} 张画布`,
+        warnings: result.warnings,
+        restoreFocus: () => this.safeFocusTarget(),
+      });
     } catch (error) {
       new Notice(`导入 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1439,7 +1445,7 @@ export class NewMindView extends TextFileView {
       const bytes = await exportXMind(document, {
         appVersion: "0.1.0",
         onWarnings: (warnings) => {
-          exportWarnings = warnings;
+          exportWarnings = [...warnings];
         },
         loadResource: async (src) => {
           if (/^https?:/i.test(src) || src.startsWith("xap:")) return undefined;
@@ -1452,11 +1458,26 @@ export class NewMindView extends TextFileView {
       });
       const target = file.path.replace(/\.md$/i, "") + ".xmind";
       await this.app.vault.adapter.writeBinary(target, bytes.slice().buffer);
-      const warning = exportWarnings.length > 0 ? `；${exportWarnings.slice(0, 3).join("；")}` : "";
-      new Notice(`已导出 ${target}${warning}`);
+      presentInteropResult(this.app, {
+        kind: "export",
+        summary: `已导出 ${target}`,
+        warnings: exportWarnings,
+        restoreFocus: () => this.safeFocusTarget(),
+      });
     } catch (error) {
       new Notice(`导出 .xmind 失败：${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  /** 结果对话框关闭后回到当前真正活跃视图的画布；导入打开新文件后旧视图可能已失效。 */
+  private safeFocusTarget(): HTMLElement | null {
+    const active = this.app.workspace.getActiveViewOfType?.(NewMindView) ?? null;
+    const activeCanvas = active?.containerEl?.querySelector<HTMLElement>(".newmind-canvas-wrap") ?? null;
+    if (activeCanvas?.isConnected) return activeCanvas;
+    if (this.canvasEl?.isConnected) return this.canvasEl;
+    if (active?.containerEl?.isConnected) return active.containerEl;
+    if (this.rootEl?.isConnected) return this.rootEl;
+    return null;
   }
 
   private exportBasePath(): string | null {
