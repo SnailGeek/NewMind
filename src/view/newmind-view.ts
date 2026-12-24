@@ -2067,7 +2067,10 @@ export class NewMindView extends TextFileView {
       this.render();
       return;
     }
-    store.execute({ type: "set-text", id, text });
+    const result = store.execute({ type: "set-text", id, text });
+    // 空白文本等被模型视为无修改时不触发 store 订阅重绘；编辑框已隐藏，
+    // 仍需恢复画布上的普通文字渲染，避免目标主题一直空着。
+    if (!result.changed) this.render();
   }
 
   private startEdit(id: string, selectAll = false): void {

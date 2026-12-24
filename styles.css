@@ -294,12 +294,27 @@
   border-radius: 16px;
   outline: none;
   background: transparent;
-  box-shadow: 0 0 0 2px #ffffff;
+  box-shadow: none;
   resize: none;
   overflow: hidden;
   text-align: center;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.newmind-canvas-wrap textarea.newmind-node-editor,
+.newmind-canvas-wrap textarea.newmind-node-editor:hover,
+.newmind-canvas-wrap textarea.newmind-node-editor:focus,
+.newmind-canvas-wrap textarea.newmind-node-editor:focus-visible,
+.newmind-canvas-wrap textarea.newmind-node-editor:active {
+  /* 填充、圆角、椭圆轮廓与边框都由画布 SVG 绘制；覆盖层只显示可编辑文字。
+     宿主对 textarea 默认态/聚焦态的通用背景、边框、轮廓与阴影不得压过这里。 */
+  border: none !important;
+  outline: none !important;
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  box-shadow: none !important;
 }
 
 .newmind-node-editor[hidden] {
