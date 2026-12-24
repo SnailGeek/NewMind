@@ -274,6 +274,313 @@ describe("主题显式样式布局、场景与静态导出", () => {
 });
 
 describe("XMind 显式样式导入导出", () => {
+  it("导入把不透明的八位颜色规范化为大写六位并保留三个独立颜色覆盖", () => {
+    const bytes = contentXMind({
+      id: "root",
+      class: "topic",
+      title: "根",
+      children: {
+        attached: [
+          {
+            id: "opaque",
+            title: "全显式",
+            style: {
+              properties: {
+                "svg:fill": "#ffd966FF",
+                "fo:color": "#FFFFFFff",
+                "border-line-color": "#AaBbCcFf",
+                "border-line-width": "6pt",
+                "shape-class": "org.xmind.topicShape.ellipse",
+                "fo:text-align": "right",
+              },
+            },
+          },
+          {
+            id: "lowercase",
+            title: "六位小写",
+            style: {
+              properties: {
+                "svg:fill": "#aabbcc",
+                "fo:color": "#ffffff",
+                "border-line-color": "#112233",
+              },
+            },
+          },
+          {
+            id: "fill-only",
+            title: "仅填充",
+            style: { properties: { "svg:fill": "#FFD966ff" } },
+          },
+          {
+            id: "explicit-default",
+            title: "显式默认",
+            style: {
+              properties: {
+                "svg:fill": "#FFFFFFFF",
+                "fo:color": "#000000FF",
+                "border-line-color": "#FFFFFFff",
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    const result = importXMind(bytes);
+    expect(result.warnings).toEqual([]);
+    const document = roundTripNewMind(result.document);
+    expect(document.root.style).toBeUndefined();
+    const [opaque, lowercase, fillOnly, explicitDefault] = document.root.children;
+    expect(opaque!.style).toEqual({
+      fill: "#FFD966",
+      textColor: "#FFFFFF",
+      borderColor: "#AABBCC",
+      borderWidth: 6,
+      shape: "ellipse",
+      align: "right",
+    });
+    expect(lowercase!.style).toEqual({
+      fill: "#AABBCC",
+      textColor: "#FFFFFF",
+      borderColor: "#112233",
+    });
+    expect(fillOnly!.style).toEqual({ fill: "#FFD966" });
+    expect(explicitDefault!.style).toEqual({
+      fill: "#FFFFFF",
+      textColor: "#000000",
+      borderColor: "#FFFFFF",
+    });
+
+    const serialized = serializeNewMindMarkdown(result.document);
+    expect(serialized).toContain("#FFD966");
+    expect(serialized).not.toMatch(/#[0-9a-fA-F]{8}/);
+    expect(parseNewMindMarkdown(serialized).root.children[0]!.style).toEqual({
+      fill: "#FFD966",
+      textColor: "#FFFFFF",
+      borderColor: "#AABBCC",
+      borderWidth: 6,
+      shape: "ellipse",
+      align: "right",
+    });
+  });
+
+  it("半透明八位颜色只降级对应字段并保留同一主题的其他有效样式", () => {
+    const bytes = contentXMind({
+      id: "root",
+      title: "根",
+      children: {
+        attached: [
+          {
+            id: "all-semi",
+            title: "半透明全部",
+            style: {
+              properties: {
+                "svg:fill": "#FFD96680",
+                "fo:color": "#11223300",
+                "border-line-color": "#AABBCCfe",
+                "border-line-width": "5pt",
+                "shape-class": "org.xmind.topicShape.rect",
+                "fo:text-align": "center",
+              },
+            },
+          },
+          {
+            id: "mixed",
+            title: "混合半透明",
+            style: {
+              properties: {
+                "svg:fill": "#FFD9667F",
+                "fo:color": "#123456ff",
+                "border-line-color": "#65432180",
+                "border-line-width": "3",
+                "shape-class": "org.xmind.topicShape.ellipse",
+                "fo:text-align": "left",
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    const result = importXMind(bytes);
+    const document = roundTripNewMind(result.document);
+    expect(document.root.children[0]!.style).toEqual({
+      borderWidth: 5,
+      shape: "rect",
+      align: "center",
+    });
+    expect(document.root.children[1]!.style).toEqual({
+      textColor: "#123456",
+      borderWidth: 3,
+      shape: "ellipse",
+      align: "left",
+    });
+    const warnings = result.warnings.join("\n");
+    expect(warnings).toContain("「半透明全部」");
+    expect(warnings).toContain("「混合半透明」");
+    expect(warnings).toContain("填充不是不透明纯色");
+    expect(warnings).toContain("文字颜色不是不透明纯色");
+    expect(warnings).toContain("边框颜色不是不透明纯色");
+    expect(warnings).not.toContain("渐变");
+    expect(warnings).not.toContain("形状");
+    expect(warnings).not.toContain("对齐");
+    expect(serializeNewMindMarkdown(result.document)).not.toMatch(/#[0-9a-fA-F]{8}/);
+  });
+
+  it("特效优先于同字段的不透明八位颜色，inherited、缺失与 solid 保持原语义", () => {
+    const bytes = contentXMind({
+      id: "root",
+      title: "根",
+      children: {
+        attached: [
+          {
+            id: "fill-gradient",
+            title: "渐变填充",
+            style: {
+              properties: {
+                "svg:fill": "#FFD966FF",
+                "fill-gradient": JSON.stringify({ angle: 90 }),
+                "fo:color": "#123456FF",
+                "border-line-color": "#AABBCCFF",
+                "border-line-width": "4pt",
+                "shape-class": "org.xmind.topicShape.rect",
+                "fo:text-align": "left",
+              },
+            },
+          },
+          {
+            id: "opacity",
+            title: "半透明填充",
+            style: {
+              properties: {
+                "svg:fill": "#FFD966FF",
+                "svg:opacity": "50%",
+                "fo:color": "#123456FF",
+              },
+            },
+          },
+          {
+            id: "border-gradient",
+            title: "渐变边框",
+            style: {
+              properties: {
+                "border-line-color": "#AABBCCFF",
+                "border-gradient": "linear-gradient(#FF0000, #00FF00)",
+                "border-line-width": "2pt",
+                "fo:color": "#123456FF",
+              },
+            },
+          },
+          {
+            id: "inherited",
+            title: "继承与继承效果",
+            style: {
+              properties: {
+                "svg:opacity": "inherited",
+                "svg:fill": "inherited",
+                "fill-pattern": "solid",
+                "fo:color": "inherited",
+                "border-gradient": "inherited",
+                "border-line-color": "inherited",
+                "border-line-width": "inherited",
+                "shape-class": "inherited",
+                "fo:text-align": "inherited",
+              },
+            },
+          },
+          {
+            id: "solid",
+            title: "solid 纹理",
+            style: {
+              properties: {
+                "svg:fill": "#FFD966ff",
+                "fill-pattern": "solid",
+                "svg:opacity": "100%",
+                "fo:color": "#123456FF",
+                "border-line-width": "2",
+              },
+            },
+          },
+        ],
+      },
+    });
+
+    const result = importXMind(bytes);
+    const document = roundTripNewMind(result.document);
+    const [fillGradient, opacity, borderGradient, inherited, solid] = document.root.children;
+    expect(fillGradient!.style).toEqual({
+      textColor: "#123456",
+      borderColor: "#AABBCC",
+      borderWidth: 4,
+      shape: "rect",
+      align: "left",
+    });
+    expect(opacity!.style).toEqual({ textColor: "#123456" });
+    expect(borderGradient!.style).toEqual({
+      textColor: "#123456",
+      borderWidth: 2,
+    });
+    expect(inherited!.style).toBeUndefined();
+    expect(solid!.style).toEqual({
+      fill: "#FFD966",
+      textColor: "#123456",
+      borderWidth: 2,
+    });
+
+    const warnings = result.warnings.join("\n");
+    expect(warnings).toContain("「渐变填充」");
+    expect(warnings).toContain("「半透明填充」");
+    expect(warnings).toContain("填充含渐变、纹理或半透明效果");
+    expect(warnings).toContain("「渐变边框」");
+    expect(warnings).toContain("边框含渐变效果");
+    expect(warnings).not.toContain("不是不透明纯色");
+    expect(warnings).not.toContain("「继承与继承效果」");
+    expect(warnings).not.toContain("「solid 纹理」");
+  });
+
+  it("非法颜色格式仍被忽略并警告", () => {
+    const invalidColors: unknown[] = [
+      "FFD966",
+      "#FFF",
+      "#FFFF",
+      "#FFFFF",
+      "#FFD966F",
+      "#FFD966F00",
+      "#GGD966",
+      "#FFD9Z6",
+      " #FFD966FF",
+      "#FFD966FF ",
+      "#FFD966\n",
+      "#FFD966FF\n",
+      "#FFD966FF\r\n",
+      "red",
+      "rgb(255, 217, 102)",
+      "rgba(255, 217, 102, 1)",
+      16766720,
+      null,
+    ];
+    const bytes = contentXMind({
+      id: "root",
+      title: "根",
+      children: {
+        attached: invalidColors.map((value, index) => ({
+          id: `bad${index}`,
+          title: `非法${index}`,
+          style: { properties: { "svg:fill": value } },
+        })),
+      },
+    });
+
+    const result = importXMind(bytes);
+    expect(result.document.root.children.every((child) => child.style === undefined)).toBe(true);
+    const warnings = result.warnings.join("\n");
+    expect(warnings).toContain("「非法0」");
+    expect(warnings).toContain("「非法1」");
+    expect(warnings).toContain("「非法2」");
+    expect(warnings).toContain(`等 ${invalidColors.length} 个主题`);
+    expect(warnings).toContain("不是不透明纯色");
+  });
+
   it("导出六个显式字段并保持无覆盖的字段不写入", async () => {
     let warnings: string[] = [];
     const bytes = await exportXMind(
@@ -459,5 +766,156 @@ describe("XMind 显式样式导入导出", () => {
     ]);
     expect(result.warnings.join("\n")).toContain("1–12");
     expect(result.warnings.join("\n")).toContain("「越界」");
+  });
+
+  it("导出只写六位大写颜色，六种显式状态不虚构字段且重导入语义一致", async () => {
+    let warnings: string[] = [];
+    const bytes = await exportXMind(
+      {
+        version: 2,
+        root: {
+          id: "root",
+          text: "根",
+          children: [
+            {
+              id: "full",
+              text: "六项显式",
+              style: {
+                fill: "#aabbcc",
+                textColor: "#112233",
+                borderColor: "#ff0000",
+                borderWidth: 6,
+                shape: "ellipse",
+                align: "right",
+              },
+              children: [],
+            },
+            {
+              id: "partial",
+              text: "部分覆盖",
+              style: { fill: "#aabbcc", borderWidth: 3 },
+              children: [],
+            },
+            {
+              id: "explicit-default",
+              text: "显式默认",
+              style: {
+                fill: "#ffffff",
+                textColor: "#000000",
+                borderColor: "#ffffff",
+                borderWidth: 2,
+                shape: "rounded",
+                align: "center",
+              },
+              children: [],
+            },
+            {
+              id: "partial-reset",
+              text: "局部恢复默认",
+              style: { textColor: "#123456", borderColor: "#ff0000", borderWidth: 2 },
+              children: [],
+            },
+            { id: "cleared", text: "清除覆盖", style: {}, children: [] },
+            { id: "unset", text: "未设置", children: [] },
+          ],
+        },
+      },
+      { onWarnings: (list) => (warnings = list) },
+    );
+
+    const content = contentOf(bytes);
+    const attached = content[0].rootTopic.children.attached as Array<{
+      style?: { properties: Record<string, string> };
+    }>;
+    expect(attached[0]!.style).toEqual({
+      properties: {
+        "svg:fill": "#AABBCC",
+        "fo:color": "#112233",
+        "border-line-color": "#FF0000",
+        "border-line-width": "6pt",
+        "shape-class": "org.xmind.topicShape.ellipse",
+        "fo:text-align": "right",
+      },
+    });
+    expect(attached[1]!.style).toEqual({
+      properties: { "svg:fill": "#AABBCC", "border-line-width": "3pt" },
+    });
+    expect(attached[2]!.style).toEqual({
+      properties: {
+        "svg:fill": "#FFFFFF",
+        "fo:color": "#000000",
+        "border-line-color": "#FFFFFF",
+        "border-line-width": "2pt",
+        "shape-class": "org.xmind.topicShape.roundedRect",
+        "fo:text-align": "center",
+      },
+    });
+    expect(attached[3]!.style).toEqual({
+      properties: {
+        "fo:color": "#123456",
+        "border-line-color": "#FF0000",
+        "border-line-width": "2pt",
+      },
+    });
+    expect(attached[4]!.style).toBeUndefined();
+    expect(attached[5]!.style).toBeUndefined();
+    expect(JSON.stringify(content)).not.toMatch(/#[0-9a-fA-F]{8}/);
+    expect(warnings).toEqual([]);
+
+    const imported = importXMind(bytes);
+    expect(imported.warnings).toEqual([]);
+    expect(imported.document.root.children.map((child) => child.style)).toEqual([
+      {
+        fill: "#AABBCC",
+        textColor: "#112233",
+        borderColor: "#FF0000",
+        borderWidth: 6,
+        shape: "ellipse",
+        align: "right",
+      },
+      { fill: "#AABBCC", borderWidth: 3 },
+      {
+        fill: "#FFFFFF",
+        textColor: "#000000",
+        borderColor: "#FFFFFF",
+        borderWidth: 2,
+        shape: "rounded",
+        align: "center",
+      },
+      { textColor: "#123456", borderColor: "#FF0000", borderWidth: 2 },
+      undefined,
+      undefined,
+    ]);
+    expect(roundTripNewMind(imported.document).root.children.map((child) => child.style)).toEqual(
+      imported.document.root.children.map((child) => child.style),
+    );
+  });
+
+  it("模型中的八位颜色即使不透明也不写入 .xmind，只警告对应字段", async () => {
+    let warnings: string[] = [];
+    const bytes = await exportXMind(
+      {
+        version: 2,
+        root: {
+          id: "root",
+          text: "根",
+          style: {
+            fill: "#FFD966FF",
+            textColor: "#123456",
+            borderColor: "#AABBCC80",
+            borderWidth: 4,
+          },
+          children: [],
+        },
+      },
+      { onWarnings: (list) => (warnings = list) },
+    );
+    const content = contentOf(bytes);
+    expect(content[0].rootTopic.style).toEqual({
+      properties: { "fo:color": "#123456", "border-line-width": "4pt" },
+    });
+    expect(JSON.stringify(content)).not.toMatch(/#[0-9A-F]{8}/);
+    expect(warnings.join("\n")).toContain("「根」");
+    expect(warnings.join("\n")).toContain("未写入 .xmind");
   });
 });
