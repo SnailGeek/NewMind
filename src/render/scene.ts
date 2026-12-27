@@ -4,8 +4,23 @@ import type { DropTarget } from "../layout/drop-target";
 import { DROP_BLUE, DROP_RED, type DropIndicator } from "../layout/drop-geometry";
 import { markerById } from "../model/markers";
 import type { Relationship } from "../model/document";
-import type { TopicShape } from "../model/topic-style";
+import {
+  normalizeOpaqueHexColor,
+  resolveTopicStyle,
+  type TopicShape,
+} from "../model/topic-style";
 import { spansForLine, type SpanRun } from "../model/rich-text";
+import {
+  normalizeObjectLineWidth,
+  dashArrayForPattern,
+  resolveLinePattern,
+  resolveObjectTextStyle,
+} from "../model/object-style";
+import {
+  resolveRunStyle,
+  resolveTopicTypography,
+  type RunBaseStyle,
+} from "../model/typography";
 
 export type SceneBox = {
   id: string;
@@ -20,6 +35,8 @@ export type SceneBox = {
   shape?: TopicShape;
   stroke?: string;
   strokeWidth?: number;
+  dash?: number[];
+  data?: Record<string, string>;
 };
 
 export type SceneOutline = {
@@ -35,6 +52,7 @@ export type SceneOutline = {
   dash?: number[];
   fill?: string;
   shape?: TopicShape;
+  data?: Record<string, string>;
 };
 
 export type SceneText = {
@@ -49,6 +67,7 @@ export type SceneText = {
   anchor: "start" | "middle" | "end";
   runs?: SpanRun[];
   opacity?: number;
+  data?: Record<string, string>;
 };
 
 export type ScenePath = {
@@ -57,6 +76,18 @@ export type ScenePath = {
   stroke: string;
   strokeWidth: number;
   dash?: number[];
+  opacity?: number;
+  data?: Record<string, string>;
+};
+
+export type SceneHighlight = {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rx: number;
+  fill: string;
   opacity?: number;
 };
 
@@ -93,9 +124,12 @@ export type SceneBadge = {
 
 export type ChartScene = {
   background: string;
+  /** 外框填充等位于节点与连线之下的底板。 */
+  underlays: SceneBox[];
   paths: ScenePath[];
   boxes: SceneBox[];
   outlines: SceneOutline[];
+  highlights: SceneHighlight[];
   texts: SceneText[];
   badges: SceneBadge[];
   images: SceneImage[];
@@ -126,6 +160,7 @@ export type SceneOptions = {
   marquee?: SceneMarquee | null;
   dimmedIds?: string[] | undefined;
   selectedRelationshipId?: string | null;
+  selectedAux?: { kind: "boundary" | "summary" | "callout"; id: string; parentId?: string } | null;
   /** 跟手卡的根节点：保留蓝色原位轮廓与加号。 */
   draggedIds?: string[];
   /** 原位整个拖动子树的淡影；不传时退回 draggedIds，兼容只画根节点的调用方。 */
@@ -198,37 +233,102 @@ function todoBadge(node: LayoutNode): SceneBadge | null {
   };
 }
 
-function textLines(node: LayoutNode): SceneText[] {
-  if (node.text === "") return [];
+function textLines(node: LayoutNode, layout: ChartLayout): { texts: SceneText[]; highlights: SceneHighlight[] } {
+  const texts: SceneText[] = [];
+  const highlights: SceneHighlight[] = [];
+  if (node.text === "") return { texts, highlights };
   const lines = node.text.split("\n");
   const firstCenter = node.contentCenterY - ((lines.length - 1) * node.lineHeight) / 2;
-  return lines.map((text, index) => {
+  const textScale = node.textScale > 0 ? node.textScale : 1;
+  const base: RunBaseStyle = {
+    fontFamily: node.fontFamily,
+    fontSize: node.fontSize / textScale,
+    fontWeight: node.fontWeight,
+    color: node.textColor,
+  };
+  const anchor =
+    node.align === "left" ? ("start" as const) : node.align === "right" ? ("end" as const) : ("middle" as const);
+  const lineX =
+    node.align === "left"
+      ? node.x + node.paddingLeft
+      : node.align === "right"
+        ? node.x + node.width - node.paddingRight
+        : node.centerX;
+
+  lines.forEach((text, index) => {
     const prefix = index === 0 ? (node.numberingPrefix ?? "") : "";
-    const runs = spansForLine(node.spans, node.text, index);
-    const anchor =
-      node.align === "left" ? ("start" as const) : node.align === "right" ? ("end" as const) : ("middle" as const);
-    const x =
-      node.align === "left"
-        ? node.x + node.paddingLeft
-        : node.align === "right"
-          ? node.x + node.width - node.paddingRight
-          : node.centerX;
-    return {
+    const runs: SpanRun[] = [];
+    if (prefix !== "") {
+      runs.push({
+        text: prefix,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        color: node.textColor,
+        fontSize: node.fontSize,
+        fontFamily: node.fontFamily,
+        fontWeight: node.fontWeight,
+      });
+    }
+    for (const run of spansForLine(node.spans, node.text, index)) {
+      const style = resolveRunStyle(run, base);
+      runs.push({
+        text: run.text,
+        bold: run.bold,
+        italic: run.italic,
+        underline: run.underline,
+        strike: run.strike,
+        color: style.color,
+        fontSize: style.fontSize * textScale,
+        fontFamily: style.fontFamily,
+        fontWeight: style.fontWeight,
+        ...(style.highlight === undefined ? {} : { highlight: style.highlight }),
+      });
+    }
+    const y = firstCenter + index * node.lineHeight;
+    texts.push({
       id: `${node.id}:line:${index}`,
-      x,
-      y: firstCenter + index * node.lineHeight,
+      x: lineX,
+      y,
       text: `${prefix}${text}`,
       fontSize: node.fontSize,
       fontWeight: node.fontWeight,
       fontFamily: node.fontFamily,
       fill: node.textColor,
       anchor,
-      runs:
-        prefix === ""
-          ? runs
-          : [{ text: prefix, bold: false, italic: false, underline: false, strike: false }, ...runs],
-    };
+      runs,
+    });
+
+    const widths = runs.map((run) =>
+      run.text === ""
+        ? 0
+        : layout.measureText(run.text, {
+            fontFamily: run.fontFamily ?? node.fontFamily,
+            fontSize: run.fontSize ?? node.fontSize,
+            fontWeight: typeof run.fontWeight === "number" ? run.fontWeight : node.fontWeight,
+          }),
+    );
+    const total = widths.reduce((sum, width) => sum + width, 0);
+    let cursor = anchor === "start" ? lineX : anchor === "end" ? lineX - total : lineX - total / 2;
+    const highlightHeight = Math.max(1, node.lineHeight - 6);
+    runs.forEach((run, runIndex) => {
+      const width = widths[runIndex] ?? 0;
+      if (run.highlight) {
+        highlights.push({
+          id: `${node.id}:highlight:${index}:${runIndex}`,
+          x: cursor,
+          y: y - highlightHeight / 2,
+          width,
+          height: highlightHeight,
+          rx: 3,
+          fill: run.highlight,
+        });
+      }
+      cursor += width;
+    });
   });
+  return { texts, highlights };
 }
 
 function labelText(node: LayoutNode): SceneText | null {
@@ -329,11 +429,18 @@ function relationshipScene(
     if (!from || !to || from.id === to.id) continue;
     const curve = relationshipCurve(from, to, relationship);
     const selected = relationship.id === selectedRelationshipId;
+    const relationshipData = { "data-relationship-id": relationship.id };
+    const lineColor =
+      (relationship.style?.color ? normalizeOpaqueHexColor(relationship.style.color) : null) ?? "#E8A33D";
+    const lineWidth = normalizeObjectLineWidth(relationship.style?.width) ?? 2;
+    const pattern = resolveLinePattern(relationship.style, "solid");
+    const dash = dashArrayForPattern(pattern);
     paths.push({
       id: `relationship:${relationship.id}:hit`,
       d: curve.d,
       stroke: "transparent",
       strokeWidth: 16,
+      data: relationshipData,
     });
     if (selected) {
       paths.push({
@@ -346,10 +453,41 @@ function relationshipScene(
     paths.push({
       id: `relationship:${relationship.id}`,
       d: curve.d,
-      stroke: selected ? "#2F80ED" : (relationship.style?.color ?? "#E8A33D"),
-      strokeWidth: selected ? Math.max(3, relationship.style?.width ?? 2) : (relationship.style?.width ?? 2),
-      ...(relationship.style?.dashed ? { dash: [7, 5] } : {}),
+      stroke: selected ? "#2F80ED" : lineColor,
+      strokeWidth: selected ? Math.max(3, lineWidth) : lineWidth,
+      ...(dash ? { dash } : {}),
+      data: relationshipData,
     });
+    const arrowColor = selected ? "#2F80ED" : lineColor;
+    const [firstControl, secondControl] = curve.controlPoints;
+    if (relationship.style?.arrowStart === true) {
+      paths.push({
+        ...arrowHead(
+          `relationship:${relationship.id}:arrow-start`,
+          curve.startX,
+          curve.startY,
+          firstControl!.x,
+          firstControl!.y,
+          arrowColor,
+          lineWidth,
+        ),
+        data: relationshipData,
+      });
+    }
+    if (relationship.style?.arrowEnd === true) {
+      paths.push({
+        ...arrowHead(
+          `relationship:${relationship.id}:arrow-end`,
+          curve.endX,
+          curve.endY,
+          secondControl!.x,
+          secondControl!.y,
+          arrowColor,
+          lineWidth,
+        ),
+        data: relationshipData,
+      });
+    }
     if (selected) {
       curve.controlPoints.forEach((point, index) => {
         handles.push({
@@ -365,24 +503,61 @@ function relationshipScene(
       const [first, second] = curve.controlPoints;
       const midX = (curve.startX + 3 * first!.x + 3 * second!.x + curve.endX) / 8;
       const midY = (curve.startY + 3 * first!.y + 3 * second!.y + curve.endY) / 8;
+      const textStyle = resolveObjectTextStyle(relationship.style, {
+        fontFamily: FONT_FAMILY,
+        fontSize: 14,
+        fontWeight: 400,
+        color: "#E8C27A",
+      });
       texts.push({
         id: `relationship:${relationship.id}:text`,
         x: midX,
         y: midY - 10,
         text: relationship.text,
-        fontSize: 14,
-        fontWeight: 400,
-        fontFamily: "system-ui, sans-serif",
-        fill: "#E8C27A",
+        fontSize: textStyle.fontSize,
+        fontWeight: textStyle.fontWeight,
+        fontFamily: textStyle.fontFamily,
+        fill: textStyle.color,
         anchor: "middle",
+        data: relationshipData,
       });
     }
   }
   return { paths, texts, handles };
 }
 
-function boundaryScene(layout: ChartLayout): SceneOutline[] {
+function arrowHead(
+  id: string,
+  tipX: number,
+  tipY: number,
+  fromX: number,
+  fromY: number,
+  color: string,
+  width: number,
+): ScenePath {
+  const angle = Math.atan2(tipY - fromY, tipX - fromX);
+  const size = 8 + width * 1.4;
+  const spread = Math.PI / 6;
+  const leftX = tipX - size * Math.cos(angle - spread);
+  const leftY = tipY - size * Math.sin(angle - spread);
+  const rightX = tipX - size * Math.cos(angle + spread);
+  const rightY = tipY - size * Math.sin(angle + spread);
+  return {
+    id,
+    d: `M ${leftX} ${leftY} L ${tipX} ${tipY} L ${rightX} ${rightY}`,
+    stroke: color,
+    strokeWidth: Math.max(1, width),
+    opacity: 0.95,
+  };
+}
+
+function boundaryScene(
+  layout: ChartLayout,
+  selectedBoundaryId: string | undefined,
+): { outlines: SceneOutline[]; texts: SceneText[]; underlays: SceneBox[] } {
   const outlines: SceneOutline[] = [];
+  const texts: SceneText[] = [];
+  const underlays: SceneBox[] = [];
   for (const boundary of layout.boundaries) {
     const nodes = boundary.topicIds
       .map((id) => layout.nodeById.get(id))
@@ -392,6 +567,40 @@ function boundaryScene(layout: ChartLayout): SceneOutline[] {
     const minY = Math.min(...nodes.map((node) => node.y)) - 18;
     const maxX = Math.max(...nodes.map((node) => node.x + node.width)) + 18;
     const maxY = Math.max(...nodes.map((node) => node.y + node.height)) + 18;
+    const data = { "data-boundary-id": boundary.id };
+    const lineColor =
+      (boundary.style?.color ? normalizeOpaqueHexColor(boundary.style.color) : null) ?? "#F2B804";
+    const lineWidth = normalizeObjectLineWidth(boundary.style?.width) ?? 2;
+    const pattern = resolveLinePattern(boundary.style, "dashed");
+    const dash = dashArrayForPattern(pattern);
+    const fill = boundary.style?.fill ? normalizeOpaqueHexColor(boundary.style.fill) ?? undefined : undefined;
+    if (fill) {
+      underlays.push({
+        id: `boundary:${boundary.id}:fill`,
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+        rx: 18,
+        fill,
+        opacity: 0.9,
+        data,
+      });
+    }
+    if (boundary.id === selectedBoundaryId) {
+      outlines.push({
+        id: `boundary:${boundary.id}:halo`,
+        x: minX,
+        y: minY,
+        width: maxX - minX,
+        height: maxY - minY,
+        rx: 18,
+        stroke: "rgba(47,128,237,0.28)",
+        strokeWidth: lineWidth + 8,
+        opacity: 1,
+        data,
+      });
+    }
     outlines.push({
       id: `boundary:${boundary.id}`,
       x: minX,
@@ -399,16 +608,41 @@ function boundaryScene(layout: ChartLayout): SceneOutline[] {
       width: maxX - minX,
       height: maxY - minY,
       rx: 18,
-      stroke: boundary.style?.color ?? "#F2B804",
-      strokeWidth: 2,
+      stroke: lineColor,
+      strokeWidth: lineWidth,
       opacity: 0.95,
-      ...(boundary.style?.dashed === false ? {} : { dash: [8, 6] }),
+      ...(dash ? { dash } : {}),
+      data,
     });
+    if (boundary.text) {
+      const textStyle = resolveObjectTextStyle(boundary.style, {
+        fontFamily: FONT_FAMILY,
+        fontSize: 14,
+        fontWeight: 500,
+        color: lineColor,
+      });
+      texts.push({
+        id: `boundary:${boundary.id}:text`,
+        x: minX + 12,
+        y: minY + 16,
+        text: boundary.text,
+        fontSize: textStyle.fontSize,
+        fontWeight: textStyle.fontWeight,
+        fontFamily: textStyle.fontFamily,
+        fill: textStyle.color,
+        anchor: "start",
+        data,
+      });
+    }
   }
-  return outlines;
+  return { outlines, texts, underlays };
 }
 
-function summaryScene(layout: ChartLayout, node: LayoutNode): { paths: ScenePath[]; boxes: SceneBox[]; texts: SceneText[] } {
+function summaryScene(
+  layout: ChartLayout,
+  node: LayoutNode,
+  selectedAux: SceneOptions["selectedAux"],
+): { paths: ScenePath[]; boxes: SceneBox[]; texts: SceneText[] } {
   const paths: ScenePath[] = [];
   const boxes: SceneBox[] = [];
   const texts: SceneText[] = [];
@@ -420,69 +654,176 @@ function summaryScene(layout: ChartLayout, node: LayoutNode): { paths: ScenePath
     const first = children[summary.startIndex];
     const last = children[summary.endIndex];
     if (!first || !last) continue;
+    const data = { "data-summary-id": summary.id, "data-summary-parent-id": node.id };
+    const selected =
+      selectedAux?.kind === "summary" &&
+      selectedAux.id === summary.id &&
+      (selectedAux.parentId === undefined || selectedAux.parentId === node.id);
+    const textStyle = resolveObjectTextStyle(summary.style, {
+      fontFamily: FONT_FAMILY,
+      fontSize: 16,
+      fontWeight: 500,
+      color: "#FFFFFF",
+    });
+    const lineColor =
+      (summary.style?.color ? normalizeOpaqueHexColor(summary.style.color) : null) ?? "#9A9A9A";
+    const lineWidth = normalizeObjectLineWidth(summary.style?.width) ?? 2;
+    const pattern = resolveLinePattern(summary.style, "solid");
+    const dash = dashArrayForPattern(pattern);
+    const hasExplicitLineStyle =
+      summary.style?.color !== undefined ||
+      summary.style?.width !== undefined ||
+      summary.style?.dashed !== undefined ||
+      summary.style?.linePattern !== undefined;
+    const fill = (summary.style?.fill === undefined ? null : normalizeOpaqueHexColor(summary.style.fill)) ?? "#2A2A2A";
     const bracketX = Math.max(first.x + first.width, last.x + last.width) + 14;
     const top = first.centerY;
     const bottom = last.centerY;
     paths.push({
       id: `summary:${summary.id}:bracket`,
       d: `M ${bracketX - 10} ${top} H ${bracketX} V ${bottom} H ${bracketX - 10}`,
-      stroke: "#9A9A9A",
-      strokeWidth: 2,
+      stroke: selected ? "#2F80ED" : lineColor,
+      strokeWidth: selected ? Math.max(3, lineWidth) : lineWidth,
+      ...(dash ? { dash } : {}),
+      data,
     });
     const boxX = bracketX + 10;
-    const boxY = (top + bottom) / 2 - 20;
+    const measured = layout.measureText(summary.text, {
+      fontFamily: textStyle.fontFamily,
+      fontSize: textStyle.fontSize,
+      fontWeight: textStyle.fontWeight,
+    });
+    const boxWidth = Math.max(156, measured + 32);
+    const boxHeight = Math.max(40, textStyle.fontSize * 2.4);
+    const boxY = (top + bottom) / 2 - boxHeight / 2;
+    const boxStroke = selected ? "#2F80ED" : hasExplicitLineStyle ? lineColor : undefined;
+    const boxStrokeWidth = selected ? Math.max(3, lineWidth) : hasExplicitLineStyle ? lineWidth : undefined;
     boxes.push({
       id: `summary:${summary.id}:box`,
       x: boxX,
       y: boxY,
-      width: 156,
-      height: 40,
+      width: boxWidth,
+      height: boxHeight,
       rx: 10,
-      fill: "#2A2A2A",
+      fill,
+      ...(boxStroke === undefined || boxStrokeWidth === undefined
+        ? {}
+        : { stroke: boxStroke, strokeWidth: boxStrokeWidth }),
+      ...(dash && hasExplicitLineStyle ? { dash } : {}),
+      data,
     });
     texts.push({
       id: `summary:${summary.id}:text`,
-      x: boxX + 78,
-      y: boxY + 20,
+      x: boxX + boxWidth / 2,
+      y: boxY + boxHeight / 2,
       text: summary.text,
-      fontSize: 16,
-      fontWeight: 500,
-      fontFamily: "system-ui, sans-serif",
-      fill: "#FFFFFF",
+      fontSize: textStyle.fontSize,
+      fontWeight: textStyle.fontWeight,
+      fontFamily: textStyle.fontFamily,
+      fill: textStyle.color,
       anchor: "middle",
+      data,
     });
   }
   return { paths, boxes, texts };
 }
 
-function calloutScene(node: LayoutNode): { paths: ScenePath[]; boxes: SceneBox[]; texts: SceneText[] } {
+function calloutScene(
+  layout: ChartLayout,
+  node: LayoutNode,
+  selectedAux: SceneOptions["selectedAux"],
+): { paths: ScenePath[]; boxes: SceneBox[]; texts: SceneText[] } {
   if (!node.callout) return { paths: [], boxes: [], texts: [] };
+  const callout = node.callout;
+  const data = { "data-callout-id": callout.id, "data-callout-parent-id": node.id };
+  const selected = selectedAux?.kind === "callout" && selectedAux.id === callout.id;
+  const resolved = resolveTopicStyle(
+    callout.style ? { style: callout.style } : {},
+    { fill: "#2F2F2F", textColor: "#FFFFFF" },
+  );
+  const typography = resolveTopicTypography(callout.style, {
+    fontFamily: FONT_FAMILY,
+    fontSize: 16,
+    fontWeight: 400,
+    lineHeight: 20,
+  });
   const x = node.x + node.width + 28;
   const y = node.y - 14;
-  const width = 176;
-  const height = 44;
+  const measured = layout.measureText(callout.text, {
+    fontFamily: typography.fontFamily,
+    fontSize: typography.fontSize,
+    fontWeight: typography.fontWeight,
+  });
+  const width = Math.max(176, measured + 32);
+  const height = Math.max(44, typography.lineHeight * 2.2);
+  let runs: SpanRun[] | undefined;
+  if (callout.spans && callout.spans.length > 0 && !callout.text.includes("\n")) {
+    const base: RunBaseStyle = {
+      fontFamily: typography.fontFamily,
+      fontSize: typography.fontSize,
+      fontWeight: typography.fontWeight,
+      color: resolved.textColor,
+    };
+    runs = spansForLine(callout.spans, callout.text, 0).map((run) => {
+      const style = resolveRunStyle(run, base);
+      return {
+        text: run.text,
+        bold: run.bold,
+        italic: run.italic,
+        underline: run.underline,
+        strike: run.strike,
+        color: style.color,
+        fontSize: style.fontSize,
+        fontFamily: style.fontFamily,
+        fontWeight: style.fontWeight,
+        ...(style.highlight === undefined ? {} : { highlight: style.highlight }),
+      };
+    });
+  }
+  const boxStroke = selected ? "#2F80ED" : resolved.borderEnabled ? resolved.borderColor : undefined;
+  const boxStrokeWidth = selected ? Math.max(2, resolved.borderWidth) : resolved.borderEnabled ? resolved.borderWidth : undefined;
   return {
     paths: [
       {
-        id: `callout:${node.callout.id}:leader`,
+        id: `callout:${callout.id}:leader`,
         d: `M ${node.x + node.width} ${node.y + 12} C ${node.x + node.width + 14} ${node.y + 12}, ${x - 10} ${y + 8}, ${x} ${y + 14}`,
-        stroke: "#8C8C8C",
+        stroke:
+          (callout.style?.borderColor ? normalizeOpaqueHexColor(callout.style.borderColor) : null) ??
+          "#8C8C8C",
         strokeWidth: 1.5,
         dash: [4, 4],
+        data,
       },
     ],
-    boxes: [{ id: `callout:${node.callout.id}:box`, x, y, width, height, rx: 10, fill: "#2F2F2F" }],
+    boxes: [
+      {
+        id: `callout:${callout.id}:box`,
+        x,
+        y,
+        width,
+        height,
+        rx: 10,
+        fill: resolved.fill,
+        shape: resolved.shape,
+        ...(boxStroke === undefined || boxStrokeWidth === undefined
+          ? {}
+          : { stroke: boxStroke, strokeWidth: boxStrokeWidth }),
+        data,
+      },
+    ],
     texts: [
       {
-        id: `callout:${node.callout.id}:text`,
+        id: `callout:${callout.id}:text`,
         x: x + width / 2,
         y: y + height / 2,
-        text: node.callout.text,
-        fontSize: 16,
-        fontWeight: 400,
-        fontFamily: "system-ui, sans-serif",
-        fill: "#FFFFFF",
+        text: callout.text,
+        fontSize: typography.fontSize,
+        fontWeight: typography.fontWeight,
+        fontFamily: typography.fontFamily,
+        fill: resolved.textColor,
         anchor: "middle",
+        ...(runs === undefined ? {} : { runs }),
+        data,
       },
     ],
   };
@@ -493,6 +834,7 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
   const ghostIds = new Set(options.ghostIds ?? options.draggedIds ?? []);
   const scene: ChartScene = {
     background: layout.background,
+    underlays: [],
     paths: layout.edges.map((edge) => ({
       id: edge.id,
       d: edge.path,
@@ -504,6 +846,7 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
     })),
     boxes: [],
     outlines: [],
+    highlights: [],
     texts: [],
     badges: [],
     images: [],
@@ -515,7 +858,13 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
   scene.paths.push(...relationships.paths);
   scene.texts.push(...relationships.texts);
   scene.handles.push(...relationships.handles);
-  scene.outlines.push(...boundaryScene(layout));
+  const boundaries = boundaryScene(
+    layout,
+    options.selectedAux?.kind === "boundary" ? options.selectedAux.id : undefined,
+  );
+  scene.outlines.push(...boundaries.outlines);
+  scene.texts.push(...boundaries.texts);
+  scene.underlays.push(...boundaries.underlays);
 
   for (const node of layout.nodes) {
     const dragged = draggedRoots.has(node.id);
@@ -564,8 +913,9 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
     }
 
     if (node.id !== editingId) {
-      const lines = textLines(node);
-      scene.texts.push(...lines);
+      const lines = textLines(node, layout);
+      scene.texts.push(...lines.texts);
+      scene.highlights.push(...lines.highlights);
     }
     if (node.equation !== undefined && node.equationY !== undefined) {
       scene.texts.push({
@@ -600,11 +950,11 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
     if (node.hasChildren && (node.collapsed || node.id === hoveredId || node.id === options.selectedId)) {
       scene.badges.push(collapseBadge(node));
     }
-    const summary = summaryScene(layout, node);
+    const summary = summaryScene(layout, node, options.selectedAux);
     scene.paths.push(...summary.paths);
     scene.boxes.push(...summary.boxes);
     scene.texts.push(...summary.texts);
-    const callout = calloutScene(node);
+    const callout = calloutScene(layout, node, options.selectedAux);
     scene.paths.push(...callout.paths);
     scene.boxes.push(...callout.boxes);
     scene.texts.push(...callout.texts);
@@ -654,6 +1004,7 @@ export function buildScene(layout: ChartLayout, options: SceneOptions): ChartSce
       return dimmed.has(separator >= 0 ? id.slice(0, separator) : id);
     };
     for (const box of scene.boxes) if (box.isNode && faded(box.id)) box.opacity = 0.16;
+    for (const highlight of scene.highlights) if (faded(highlight.id)) highlight.opacity = 0.16;
     for (const text of scene.texts) if (faded(text.id)) text.opacity = 0.16;
     for (const badge of scene.badges) if (faded(badge.id)) badge.opacity = 0.16;
     for (const image of scene.images) if (faded(image.id)) image.opacity = 0.16;
@@ -669,6 +1020,7 @@ function applyGhostOpacity(scene: ChartScene, ghostIds: ReadonlySet<string>): vo
     return ghostIds.has(separator >= 0 ? id.slice(0, separator) : id);
   };
   for (const box of scene.boxes) if (belongsToGhost(box.id)) box.opacity = GHOST_OPACITY;
+  for (const highlight of scene.highlights) if (belongsToGhost(highlight.id)) highlight.opacity = GHOST_OPACITY;
   for (const text of scene.texts) if (belongsToGhost(text.id)) text.opacity = GHOST_OPACITY;
   for (const badge of scene.badges) if (belongsToGhost(badge.id)) badge.opacity = GHOST_OPACITY;
   for (const image of scene.images) if (belongsToGhost(image.id)) image.opacity = GHOST_OPACITY;

@@ -1,4 +1,4 @@
-import type { ChartScene, SceneBadge } from "./scene";
+import type { ChartScene, SceneBadge, SceneBox } from "./scene";
 
 export type Viewport = {
   scale: number;
@@ -16,6 +16,57 @@ function setAttributes(target: Element, attributes: Record<string, string | numb
   for (const [name, value] of Object.entries(attributes)) {
     target.setAttribute(name, String(value));
   }
+}
+
+function setDataAttributes(target: Element, data: Record<string, string> | undefined): void {
+  if (!data) return;
+  for (const [name, value] of Object.entries(data)) target.setAttribute(name, value);
+}
+
+function appendBox(group: SVGGElement, box: SceneBox): void {
+  let shape: SVGElement;
+  if (box.shape === "ellipse") {
+    const ellipse = element("ellipse");
+    setAttributes(ellipse, {
+      cx: box.x + box.width / 2,
+      cy: box.y + box.height / 2,
+      rx: box.width / 2,
+      ry: box.height / 2,
+      fill: box.fill,
+      ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
+      ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
+    });
+    shape = ellipse;
+  } else {
+    const rect = element("rect");
+    setAttributes(rect, {
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      rx: box.rx,
+      fill: box.fill,
+      ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
+      ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
+    });
+    shape = rect;
+  }
+  if (box.dash) shape.setAttribute("stroke-dasharray", box.dash.join(" "));
+  setDataAttributes(shape, box.data);
+  if (box.data?.["data-boundary-id"]) shape.setAttribute("pointer-events", "all");
+  if (box.isNode) {
+    shape.setAttribute("data-node-id", box.id.slice(0, -":box".length));
+    shape.setAttribute("class", "newmind-node");
+  } else if (box.id === "drop-bar") {
+    shape.setAttribute("class", "newmind-drop-pill");
+  } else if (box.id.startsWith("callout:")) {
+    shape.setAttribute("class", "newmind-callout");
+  } else if (box.id.startsWith("summary:")) {
+    shape.setAttribute("class", "newmind-summary-box");
+  } else if (box.id.startsWith("boundary:")) {
+    shape.setAttribute("class", "newmind-boundary-fill");
+  }
+  group.appendChild(shape);
 }
 
 function appendBadge(group: SVGGElement, badge: SceneBadge): void {
@@ -107,6 +158,8 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
     `translate(${viewport.x} ${viewport.y}) scale(${viewport.scale})`,
   );
 
+  for (const underlay of scene.underlays ?? []) appendBox(group, underlay);
+
   for (const path of scene.paths) {
     const element_ = element("path");
     setAttributes(element_, {
@@ -118,12 +171,13 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       ...(path.opacity === undefined ? {} : { opacity: path.opacity }),
     });
     if (path.dash) element_.setAttribute("stroke-dasharray", path.dash.join(" "));
+    setDataAttributes(element_, path.data);
     if (path.id.endsWith(":drop-line") || path.id === "drop-stub") {
       element_.setAttribute("class", "newmind-drop-line");
       element_.setAttribute("stroke-linecap", "round");
     }
     if (path.id.startsWith("relationship:") && !path.id.endsWith(":halo")) {
-      const relationshipId = path.id.slice("relationship:".length).replace(/:(hit|text)$/, "");
+      const relationshipId = path.id.slice("relationship:".length).split(":")[0] ?? "";
       element_.setAttribute("data-relationship-id", relationshipId);
       element_.setAttribute("class", path.id.endsWith(":hit") ? "newmind-relationship-hit" : "newmind-relationship");
       element_.setAttribute("pointer-events", "stroke");
@@ -134,40 +188,23 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
   }
 
   for (const box of scene.boxes) {
-    let shape: SVGElement;
-    if (box.shape === "ellipse") {
-      const ellipse = element("ellipse");
-      setAttributes(ellipse, {
-        cx: box.x + box.width / 2,
-        cy: box.y + box.height / 2,
-        rx: box.width / 2,
-        ry: box.height / 2,
-        fill: box.fill,
-        ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
-        ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
-      });
-      shape = ellipse;
-    } else {
-      const rect = element("rect");
-      setAttributes(rect, {
-        x: box.x,
-        y: box.y,
-        width: box.width,
-        height: box.height,
-        rx: box.rx,
-        fill: box.fill,
-        ...(box.opacity === undefined ? {} : { opacity: box.opacity }),
-        ...(box.stroke !== undefined ? { stroke: box.stroke, "stroke-width": box.strokeWidth ?? 2 } : {}),
-      });
-      shape = rect;
-    }
-    if (box.isNode) {
-      shape.setAttribute("data-node-id", box.id.slice(0, -":box".length));
-      shape.setAttribute("class", "newmind-node");
-    } else if (box.id === "drop-bar") {
-      shape.setAttribute("class", "newmind-drop-pill");
-    }
-    group.appendChild(shape);
+    appendBox(group, box);
+  }
+
+  for (const highlight of scene.highlights) {
+    const rect = element("rect");
+    setAttributes(rect, {
+      x: highlight.x,
+      y: highlight.y,
+      width: highlight.width,
+      height: highlight.height,
+      rx: highlight.rx,
+      fill: highlight.fill,
+      "pointer-events": "none",
+      class: "newmind-text-highlight",
+      ...(highlight.opacity === undefined ? {} : { opacity: highlight.opacity }),
+    });
+    group.appendChild(rect);
   }
 
   for (const image of scene.images) {
@@ -218,6 +255,14 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       shape = rect;
     }
     if (outline.dash) shape.setAttribute("stroke-dasharray", outline.dash.join(" "));
+    setDataAttributes(shape, outline.data);
+    if (outline.data?.["data-boundary-id"]) {
+      shape.setAttribute("pointer-events", "stroke");
+      shape.setAttribute(
+        "class",
+        outline.id.endsWith(":halo") ? "newmind-boundary-halo" : "newmind-boundary",
+      );
+    }
     if (outline.id.endsWith(":drop")) shape.setAttribute("class", "newmind-drop-target");
     if (outline.id.endsWith(":drop-slot")) shape.setAttribute("class", "newmind-drop-slot");
     if (outline.id.startsWith("drop-frame")) {
@@ -241,11 +286,13 @@ export function paintScene(svg: SVGSVGElement, scene: ChartScene, viewport: View
       ...(text.opacity === undefined ? {} : { opacity: text.opacity }),
     });
     node.setAttribute("xml:space", "preserve");
+    setDataAttributes(node, text.data);
     const runs = text.runs;
     if (runs && runs.length > 0) {
       for (const run of runs) {
         const tspan = element("tspan");
-        if (run.bold) tspan.setAttribute("font-weight", "700");
+        if (run.fontWeight !== undefined) tspan.setAttribute("font-weight", String(run.fontWeight));
+        else if (run.bold) tspan.setAttribute("font-weight", "700");
         if (run.italic) tspan.setAttribute("font-style", "italic");
         const decorations = [run.underline ? "underline" : "", run.strike ? "line-through" : ""].filter(Boolean);
         if (decorations.length > 0) tspan.setAttribute("text-decoration", decorations.join(" "));

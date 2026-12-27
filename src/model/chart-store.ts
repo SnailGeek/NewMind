@@ -8,11 +8,14 @@ import {
   normalizeNewlines,
   validateDocument,
   type Boundary,
+  type BoundaryStyle,
+  type LineStyle,
   type NewMindDocument,
   type NewMindNode,
   type Numbering,
   type Relationship,
   type StructureType,
+  type SummaryStyle,
   type TextSpan,
   type ThemeSettings,
   type TopicAttachment,
@@ -20,6 +23,24 @@ import {
   type TopicImage,
   type TopicStyle,
 } from "./document";
+import {
+  BOUNDARY_STYLE_FIELDS,
+  LINE_STYLE_FIELDS,
+  SUMMARY_STYLE_FIELDS,
+  mergeObjectStyle,
+  objectStylesEqual,
+  type ObjectStylePatch,
+} from "./object-style";
+import {
+  canonicalTopicStyle,
+  findQuickStylePreset,
+  mergeTopicStyle,
+  resolveStyleScopeIds,
+  topicStylesEqual,
+  type StyleScope,
+  type TopicStylePatch,
+} from "./style-workflow";
+import { replaceInText, type SearchScope } from "./search-filter";
 export type NavigationDirection = "up" | "down" | "left" | "right";
 
 export type TopicPatch = {
@@ -54,12 +75,25 @@ export type ChartCommand =
   | { type: "delete-many"; ids: string[] }
   | { type: "toggle-collapse-many"; ids: string[]; collapsed?: boolean }
   | { type: "set-style-many"; ids: string[]; style?: TopicStyle }
+  | { type: "patch-styles"; ids: string[]; patch: TopicStylePatch | null }
+  | { type: "quick-style"; ids: string[]; presetId: string }
+  | { type: "paste-style"; ids: string[]; style: TopicStyle }
+  | { type: "update-style"; id: string; scope: StyleScope }
   | { type: "move-node"; id: string; parentId: string; index: number }
   | { type: "move-nodes"; ids: string[]; parentId: string; index: number }
   | { type: "move-node-to-floating"; id: string; x: number; y: number }
   | { type: "move-nodes-to-floating"; ids: string[]; x: number; y: number }
   | { type: "paste-subtrees"; parentId: string; nodes: NewMindNode[] }
-  | { type: "replace-text"; query: string; replacement: string }
+  | {
+      type: "replace-text";
+      query: string;
+      replacement: string;
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      scope?: SearchScope;
+      /** 只替换这些主题（当前查找/筛选匹配）；缺省替换全图。 */
+      ids?: string[];
+    }
   | { type: "insert-parent" }
   | { type: "set-text"; id: string; text: string }
   | { type: "set-spans"; id: string; spans?: TextSpan[] }
@@ -72,12 +106,37 @@ export type ChartCommand =
   | { type: "add-relationship"; fromId: string; toId: string; text?: string }
   | { type: "remove-relationship"; id: string }
   | { type: "set-relationship-controls"; id: string; controlPoints?: Array<{ x: number; y: number }> }
+  | {
+      type: "update-relationship";
+      id: string;
+      text?: string | null;
+      style?: ObjectStylePatch<LineStyle> | null;
+    }
   | { type: "add-boundary"; topicIds: string[]; text?: string }
   | { type: "remove-boundary"; id: string }
+  | {
+      type: "update-boundary";
+      id: string;
+      text?: string | null;
+      style?: ObjectStylePatch<BoundaryStyle> | null;
+    }
   | { type: "add-summary"; parentId: string; text?: string }
   | { type: "remove-summary"; parentId: string; id: string }
+  | {
+      type: "update-summary";
+      parentId: string;
+      id: string;
+      text?: string | null;
+      style?: ObjectStylePatch<SummaryStyle> | null;
+    }
   | { type: "add-callout"; parentId: string; text?: string }
   | { type: "remove-callout"; parentId: string }
+  | {
+      type: "update-callout";
+      parentId: string;
+      text?: string | null;
+      style?: TopicStylePatch | null;
+    }
   | { type: "add-floating"; x: number; y: number; text?: string }
   | { type: "remove-floating"; id: string };
 
@@ -504,6 +563,83 @@ export class ChartStore {
         }
         return dirty ? mutation(document, state.selectedId) : unchanged();
       }
+      case "patch-styles": {
+        // 多选批量局部补丁：每个主题只合并给出的字段（undefined/null 删除字段），
+        // 未提及的私有字段原样保留；整批只记一条撤销记录，也支持浮动主题。
+        const ids = [...new Set(command.ids)];
+        if (ids.length === 0) return unchanged();
+        let dirty = false;
+        if (command.patch === null) {
+          for (const id of ids) {
+            const target = findTopic(document, id);
+            if (!target || target.style === undefined) continue;
+            delete target.style;
+            dirty = true;
+          }
+          return dirty ? mutation(document, state.selectedId) : unchanged();
+        }
+        const patch = command.patch;
+        for (const id of ids) {
+          const target = findTopic(document, id);
+          if (!target) continue;
+          const merged = mergeTopicStyle(target.style, patch);
+          if (topicStylesEqual(target.style, merged)) continue;
+          if (Object.keys(merged).length === 0) delete target.style;
+          else target.style = merged;
+          dirty = true;
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
+      case "quick-style": {
+        // 快速样式是外观预设的字段级合并：不写未覆盖字段，也不动字体族/字号/字重等排版覆盖。
+        const preset = findQuickStylePreset(command.presetId);
+        if (!preset) return unchanged();
+        const ids = [...new Set(command.ids)];
+        let dirty = false;
+        for (const id of ids) {
+          const target = findTopic(document, id);
+          if (!target) continue;
+          const merged = mergeTopicStyle(target.style, preset.style);
+          if (topicStylesEqual(target.style, merged)) continue;
+          target.style = merged;
+          dirty = true;
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
+      case "paste-style": {
+        // 粘贴整份显式样式快照：每个目标各拿一份独立副本；空快照表示来源是默认外观，粘贴后清除目标覆盖。
+        const ids = [...new Set(command.ids)];
+        const snapshot = canonicalTopicStyle(command.style);
+        if (ids.length === 0) return unchanged();
+        let dirty = false;
+        for (const id of ids) {
+          const target = findTopic(document, id);
+          if (!target) continue;
+          if (topicStylesEqual(target.style, snapshot)) continue;
+          if (Object.keys(snapshot).length === 0) delete target.style;
+          else target.style = canonicalTopicStyle(snapshot);
+          dirty = true;
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
+      case "update-style": {
+        // 先取来源的显式快照，再把同一份外观（各自独立副本）写到同层兄弟或整棵子树。
+        // 不向范围外继承/扩散，范围内未选中的主题也会被显式写入，因此后续改来源不会级联。
+        const source = findTopic(document, command.id);
+        if (!source) return unchanged();
+        const snapshot = canonicalTopicStyle(source.style);
+        const targetIds = resolveStyleScopeIds(document, command.id, command.scope);
+        let dirty = false;
+        for (const id of targetIds) {
+          const target = findTopic(document, id);
+          if (!target) continue;
+          if (topicStylesEqual(target.style, snapshot)) continue;
+          if (Object.keys(snapshot).length === 0) delete target.style;
+          else target.style = canonicalTopicStyle(snapshot);
+          dirty = true;
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
       case "move-node": {
         // 源可以是树里的主题，也可以是浮动主题（拖回树里）；目标父级必须是树里的主题。
         const withSheets = ensureSheets(document);
@@ -531,8 +667,10 @@ export class ChartStore {
         if (!moved) return unchanged();
 
         delete moved.position;
-        let index = Math.max(0, Math.min(command.index, targetParent.children.length));
-        if (oldParent === targetParent && oldIndex < index) index -= 1;
+        // command.index 是移除前的目标槽位（与 move-nodes 一致）：同父下移时，
+        // 被拖主题本身占据的 1 个槽位要先从插入点扣掉，否则落到末尾/下一位会偏一格。
+        const removedBefore = oldParent === targetParent && oldIndex < command.index ? 1 : 0;
+        const index = Math.max(0, Math.min(command.index - removedBefore, targetParent.children.length));
         targetParent.children.splice(index, 0, moved);
         adjustSummariesForInsertion(targetParent, index);
         delete targetParent.collapsed;
@@ -670,24 +808,46 @@ export class ChartStore {
       }
       case "replace-text": {
         const query = command.query;
-        if (query.length === 0) return unchanged();
+        if (query.trim().length === 0) return unchanged();
+        const scope = command.scope ?? "all";
+        const options = {
+          // 兼容旧的 replace-text 调用：不传选项时保持区分大小写；视图层会显式传入查找栏的开关。
+          caseSensitive: command.caseSensitive ?? true,
+          ...(command.wholeWord === undefined ? {} : { wholeWord: command.wholeWord }),
+        };
+        const only = command.ids === undefined ? null : new Set(command.ids);
         let dirty = false;
         const replaceIn = (node: NewMindNode): void => {
-          if (node.text.includes(query)) {
-            node.text = node.text.split(query).join(command.replacement);
-            delete node.spans;
-            dirty = true;
+          if (only === null || only.has(node.id)) {
+            if (scope !== "note" && node.text.trim() !== "") {
+              const replaced = replaceInText(node.text, query, command.replacement, options);
+              if (replaced.count > 0) {
+                node.text = replaced.text;
+                delete node.spans;
+                dirty = true;
+              }
+            }
+            if (scope !== "topic" && node.note !== undefined) {
+              const replaced = replaceInText(node.note, query, command.replacement, options);
+              if (replaced.count > 0) {
+                node.note = replaced.text;
+                delete node.noteSpans;
+                dirty = true;
+              }
+            }
           }
-          if (node.note?.includes(query)) {
-            node.note = node.note.split(query).join(command.replacement);
-            delete node.noteSpans;
-            dirty = true;
+          if (node.callout) {
+            // 标注与普通主题一起参与替换（是否受 ids 限制由上面的 only 决定）。
+            replaceIn(node.callout);
           }
-          node.children.forEach(replaceIn);
-          if (node.callout) replaceIn(node.callout);
+          for (const child of node.children) {
+            replaceIn(child);
+          }
         };
         replaceIn(document.root);
-        for (const floating of activeSheet(document).floating ?? []) replaceIn(floating);
+        for (const floating of activeSheet(document).floating ?? []) {
+          replaceIn(floating);
+        }
         return dirty ? mutation(document, state.selectedId) : unchanged();
       }
       case "set-text": {
@@ -915,6 +1075,39 @@ export class ChartStore {
         else delete relationship.controlPoints;
         return mutation(withSheets, state.selectedId);
       }
+      case "update-relationship": {
+        const withSheets = ensureSheets(document);
+        const sheet = activeSheet(withSheets);
+        const relationship = (sheet.relationships ?? []).find((item) => item.id === command.id);
+        if (!relationship) return unchanged();
+        let dirty = false;
+        if (command.text !== undefined) {
+          const nextText = command.text === null ? "" : normalizeNewlines(command.text);
+          if (nextText === "") {
+            if (relationship.text !== undefined) {
+              delete relationship.text;
+              dirty = true;
+            }
+          } else if (relationship.text !== nextText) {
+            relationship.text = nextText;
+            dirty = true;
+          }
+        }
+        if (command.style !== undefined) {
+          const nextStyle =
+            command.style === null
+              ? undefined
+              : mergeObjectStyle(relationship.style, command.style, LINE_STYLE_FIELDS);
+          const normalized =
+            nextStyle !== undefined && Object.keys(nextStyle).length > 0 ? nextStyle : undefined;
+          if (!objectStylesEqual(relationship.style, normalized, LINE_STYLE_FIELDS)) {
+            if (normalized) relationship.style = normalized;
+            else delete relationship.style;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(withSheets, state.selectedId) : unchanged();
+      }
       case "add-boundary": {
         const topicIds = Array.from(new Set(command.topicIds)).filter((id) => this.hasNode(document, id));
         if (topicIds.length === 0) return unchanged();
@@ -934,11 +1127,42 @@ export class ChartStore {
         else delete sheet.boundaries;
         return mutation(withSheets, state.selectedId);
       }
-      case "add-summary": {
-        const target = findLocation(document.root, command.parentId)?.node;
-        if (!target || target.children.length === 0) return unchanged();
+      case "update-boundary": {
         const withSheets = ensureSheets(document);
-        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        const sheet = activeSheet(withSheets);
+        const boundary = (sheet.boundaries ?? []).find((item) => item.id === command.id);
+        if (!boundary) return unchanged();
+        let dirty = false;
+        if (command.text !== undefined) {
+          const nextText = command.text === null ? "" : normalizeNewlines(command.text);
+          if (nextText === "") {
+            if (boundary.text !== undefined) {
+              delete boundary.text;
+              dirty = true;
+            }
+          } else if (boundary.text !== nextText) {
+            boundary.text = nextText;
+            dirty = true;
+          }
+        }
+        if (command.style !== undefined) {
+          const nextStyle =
+            command.style === null
+              ? undefined
+              : mergeObjectStyle(boundary.style, command.style, BOUNDARY_STYLE_FIELDS);
+          const normalized =
+            nextStyle !== undefined && Object.keys(nextStyle).length > 0 ? nextStyle : undefined;
+          if (!objectStylesEqual(boundary.style, normalized, BOUNDARY_STYLE_FIELDS)) {
+            if (normalized) boundary.style = normalized;
+            else delete boundary.style;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(withSheets, state.selectedId) : unchanged();
+      }
+      case "add-summary": {
+        const withSheets = ensureSheets(document);
+        const parent = findTopic(withSheets, command.parentId);
         if (!parent || parent.children.length === 0) return unchanged();
         const summary = {
           id: this.nextAuxId(withSheets),
@@ -951,7 +1175,7 @@ export class ChartStore {
       }
       case "remove-summary": {
         const withSheets = ensureSheets(document);
-        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        const parent = findTopic(withSheets, command.parentId);
         if (!parent) return unchanged();
         const next = (parent.summaries ?? []).filter((item) => item.id !== command.id);
         if (next.length === (parent.summaries ?? []).length) return unchanged();
@@ -959,21 +1183,74 @@ export class ChartStore {
         else delete parent.summaries;
         return mutation(withSheets, state.selectedId);
       }
+      case "update-summary": {
+        const parent = findTopic(document, command.parentId);
+        const summary = parent?.summaries?.find((item) => item.id === command.id);
+        if (!summary) return unchanged();
+        let dirty = false;
+        if (command.text !== undefined) {
+          const normalized = command.text === null ? "" : normalizeNewlines(command.text);
+          const nextText = normalized.trim() === "" ? "概要" : normalized;
+          if (summary.text !== nextText) {
+            summary.text = nextText;
+            dirty = true;
+          }
+        }
+        if (command.style !== undefined) {
+          const nextStyle =
+            command.style === null
+              ? undefined
+              : mergeObjectStyle(summary.style, command.style, SUMMARY_STYLE_FIELDS);
+          const normalized =
+            nextStyle !== undefined && Object.keys(nextStyle).length > 0 ? nextStyle : undefined;
+          if (!objectStylesEqual(summary.style, normalized, SUMMARY_STYLE_FIELDS)) {
+            if (normalized) summary.style = normalized;
+            else delete summary.style;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
+      }
       case "add-callout": {
-        const target = findLocation(document.root, command.parentId)?.node;
-        if (!target || target.callout !== undefined) return unchanged();
         const withSheets = ensureSheets(document);
-        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
-        if (!parent) return unchanged();
+        const parent = findTopic(withSheets, command.parentId);
+        if (!parent || parent.callout !== undefined) return unchanged();
         parent.callout = createNode(command.text ?? "标注", this.uniqueId(withSheets));
         return mutation(withSheets, state.selectedId);
       }
       case "remove-callout": {
         const withSheets = ensureSheets(document);
-        const parent = findLocation(activeSheet(withSheets).root, command.parentId)?.node;
+        const parent = findTopic(withSheets, command.parentId);
         if (!parent || parent.callout === undefined) return unchanged();
         delete parent.callout;
         return mutation(withSheets, state.selectedId);
+      }
+      case "update-callout": {
+        const parent = findTopic(document, command.parentId);
+        const callout = parent?.callout;
+        if (!callout) return unchanged();
+        let dirty = false;
+        if (command.text !== undefined) {
+          const normalized = command.text === null ? "" : normalizeNewlines(command.text);
+          const nextText = normalized.trim() === "" ? "标注" : normalized;
+          if (callout.text !== nextText) {
+            callout.text = nextText;
+            if (callout.spans !== undefined && callout.spans.map((span) => span.text).join("") !== nextText) {
+              delete callout.spans;
+            }
+            dirty = true;
+          }
+        }
+        if (command.style !== undefined) {
+          const nextStyle = command.style === null ? {} : mergeTopicStyle(callout.style, command.style);
+          const normalized = Object.keys(nextStyle).length > 0 ? nextStyle : undefined;
+          if (!topicStylesEqual(callout.style, normalized)) {
+            if (normalized) callout.style = normalized;
+            else delete callout.style;
+            dirty = true;
+          }
+        }
+        return dirty ? mutation(document, state.selectedId) : unchanged();
       }
       case "add-floating": {
         const withSheets = ensureSheets(document);

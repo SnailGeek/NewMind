@@ -3,6 +3,19 @@ import type { NewMindNode, TopicStyle } from "./document";
 export type TopicShape = NonNullable<TopicStyle["shape"]>;
 export type TopicAlign = NonNullable<TopicStyle["align"]>;
 
+/** 主题样式字段的固定顺序：快照、比较与批量补丁共用。 */
+export const TOPIC_STYLE_FIELDS = [
+  "fill",
+  "textColor",
+  "borderColor",
+  "borderWidth",
+  "shape",
+  "fontFamily",
+  "fontSize",
+  "fontWeight",
+  "align",
+] as const satisfies ReadonlyArray<keyof TopicStyle>;
+
 /** 画布、面板和导出共用的主题样式解析规则。 */
 export const TOPIC_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 export const DEFAULT_BORDER_WIDTH = 2;

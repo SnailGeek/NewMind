@@ -1,4 +1,13 @@
-import { Menu, Notice, Platform, TextFileView, setIcon, type TFile, type WorkspaceLeaf } from "obsidian";
+import {
+  Menu,
+  Notice,
+  Platform,
+  TextFileView,
+  setIcon,
+  type TFile,
+  type ViewStateResult,
+  type WorkspaceLeaf,
+} from "obsidian";
 import {
   ChartStore,
   type ChartCommand,
@@ -12,17 +21,39 @@ import {
   activeSheet,
   activeStructure,
   normalizeNewlines,
+  type BoundaryStyle,
+  type LineStyle,
   type NewMindDocument,
   type NewMindNode,
   type NumberingPattern,
   type StructureType,
+  type SummaryStyle,
+  type TopicSummary,
   type TopicStyle,
 } from "../model/document";
+import type { ObjectStylePatch } from "../model/object-style";
 import { toggleMark, type RichTextMark } from "../model/rich-text";
 import {
   THEME_SKELETONS,
   resolveTheme,
 } from "../model/themes";
+import {
+  FONT_FAMILY_PRESETS,
+  FONT_WEIGHT_PRESETS,
+  HIGHLIGHT_PRESETS,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  normalizeFontFamily,
+  normalizeFontSize,
+  normalizeFontWeight,
+} from "../model/typography";
+import {
+  QUICK_STYLE_PRESETS,
+  canonicalTopicStyle,
+  resolveStyleScopeIds,
+  type StyleScope,
+  type TopicStylePatch,
+} from "../model/style-workflow";
 import { MARKERS, MARKER_GROUPS } from "../model/markers";
 import { parseNewMindMarkdown, parseNewMindMarkdownDetailed, serializeNewMindMarkdown } from "../model/file-format";
 import { buildScene, relationshipCurve, type ChartScene } from "../render/scene";
@@ -57,9 +88,29 @@ import {
   type DropGeometryOptions,
 } from "../layout/drop-geometry";
 import { buildDragPreview } from "../model/drag-preview";
+import {
+  allDocumentLabels,
+  collectTopics,
+  hasTopicFilter,
+  isolateDocument,
+  matchTopicRecords,
+  parseLabelList,
+  visibleIdsForMatches,
+  type SearchOptions,
+  type SearchScope,
+  type TodoFilter,
+  type TopicFilter,
+} from "../model/search-filter";
+import { noteMarkdownSource } from "../model/note-markdown";
 import { NoteModal } from "./note-modal";
+import {
+  AuxObjectModal,
+  type AuxObjectEditorValue,
+  type AuxObjectKind,
+  type AuxObjectStyleInput,
+} from "./aux-object-modal";
 import { NotesOverviewModal } from "./notes-overview-modal";
-import { OutlinerModal } from "./outliner-modal";
+import { OutlinePanel } from "./outline-panel";
 import { PitchModal } from "./pitch-modal";
 import { TextPromptModal } from "./media-modal";
 import { XMindFileModal } from "./xmind-file-modal";
@@ -134,7 +185,13 @@ export class NewMindView extends TextFileView {
   private hoveredId: string | null = null;
   private editingId: string | null = null;
   private relationshipSourceId: string | null = null;
-  private selectedRelationshipId: string | null = null;
+  private selectedAux: { kind: AuxObjectKind; id: string; parentId?: string } | null = null;
+  private get selectedRelationshipId(): string | null {
+    return this.selectedAux?.kind === "relationship" ? this.selectedAux.id : null;
+  }
+  private set selectedRelationshipId(id: string | null) {
+    this.selectedAux = id === null ? null : { kind: "relationship", id };
+  }
   private relationshipHandleDrag: { pointerId: number; relationshipId: string; index: number } | null = null;
   private readonly selectedIds = new Set<string>();
   private dragState:
@@ -168,6 +225,20 @@ export class NewMindView extends TextFileView {
   private replaceInputEl: HTMLInputElement | null = null;
   private findCountEl: HTMLElement | null = null;
   private findFilterEl: HTMLInputElement | null = null;
+  private findCaseEl: HTMLButtonElement | null = null;
+  private findWholeWordEl: HTMLButtonElement | null = null;
+  private findScopeEl: HTMLSelectElement | null = null;
+  private findMarkerEl: HTMLSelectElement | null = null;
+  private findLabelEl: HTMLInputElement | null = null;
+  private findLabelListEl: HTMLDataListElement | null = null;
+  private findTodoEl: HTMLSelectElement | null = null;
+  private findBannerEl: HTMLElement | null = null;
+  private findBannerTextEl: HTMLElement | null = null;
+  private findCaseSensitive = false;
+  private findWholeWord = false;
+  private findVisibleIds: Set<string> | null = null;
+  private findTotalTopics = 0;
+  private lastFindLabelKey = "";
   private findMatches: string[] = [];
   private findIndex = -1;
   private needsInitialFit = false;
@@ -181,6 +252,8 @@ export class NewMindView extends TextFileView {
   private editorEl: HTMLTextAreaElement | null = null;
   private formatBarEl: HTMLElement | null = null;
   private inspectorEl: HTMLElement | null = null;
+  private outlinePanel: OutlinePanel | null = null;
+  private outlineOpen = false;
   private labelsInputEl: HTMLInputElement | null = null;
   private todoInputEl: HTMLInputElement | null = null;
   private numberingSelectEl: HTMLSelectElement | null = null;
@@ -198,6 +271,22 @@ export class NewMindView extends TextFileView {
   private styleBorderWidthInputEl: HTMLInputElement | null = null;
   private styleBorderWidthStateEl: HTMLElement | null = null;
   private styleBorderWidthResetEl: HTMLButtonElement | null = null;
+  private styleFontFamilySelectEl: HTMLSelectElement | null = null;
+  private styleFontSizeInputEl: HTMLInputElement | null = null;
+  private styleFontWeightSelectEl: HTMLSelectElement | null = null;
+  private styleFontFamilyStateEl: HTMLElement | null = null;
+  private styleFontSizeStateEl: HTMLElement | null = null;
+  private styleFontWeightStateEl: HTMLElement | null = null;
+  private styleFontFamilyResetEl: HTMLButtonElement | null = null;
+  private styleFontSizeResetEl: HTMLButtonElement | null = null;
+  private styleFontWeightResetEl: HTMLButtonElement | null = null;
+  private styleSelectionHintEl: HTMLElement | null = null;
+  private readonly styleActionButtons = new Map<string, HTMLButtonElement>();
+  private readonly quickStyleButtons = new Map<string, HTMLButtonElement>();
+  /** 复制样式留下的是显式字段的独立快照；null 表示尚未复制过（可粘贴空快照 {}）。 */
+  private styleClipboard: TopicStyle | null = null;
+  private formatFontFamilySelectEl: HTMLSelectElement | null = null;
+  private formatFontSizeInputEl: HTMLInputElement | null = null;
   private styleShapeButtons = new Map<TopicShape, HTMLButtonElement>();
   private styleShapeStateEl: HTMLElement | null = null;
   private styleShapeResetEl: HTMLButtonElement | null = null;
@@ -237,6 +326,17 @@ export class NewMindView extends TextFileView {
 
   getDisplayText(): string {
     return this.file?.basename ?? "NewMind 逻辑图";
+  }
+
+  override getState(): Record<string, unknown> {
+    return { ...super.getState(), outlineOpen: this.outlineOpen };
+  }
+
+  override async setState(state: any, result: ViewStateResult): Promise<void> {
+    if (state && typeof state === "object" && typeof state.outlineOpen === "boolean") {
+      this.setOutlineOpen(state.outlineOpen);
+    }
+    await super.setState(state, result);
   }
 
   getIcon(): string {
@@ -284,7 +384,8 @@ export class NewMindView extends TextFileView {
     const sheetBar = root.createDiv({ cls: "newmind-sheet-bar" });
     this.sheetBarEl = sheetBar;
 
-    const canvas = root.createDiv({ cls: "newmind-canvas-wrap" });
+    const main = root.createDiv({ cls: "newmind-main" });
+    const canvas = main.createDiv({ cls: "newmind-canvas-wrap" });
     this.canvasEl = canvas;
     canvas.tabIndex = 0;
     canvas.setAttribute("role", "application");
@@ -306,7 +407,11 @@ export class NewMindView extends TextFileView {
     const formatBar = canvas.createDiv({ cls: "newmind-format-bar" });
     formatBar.hidden = true;
     this.formatBarEl = formatBar;
-    this.registerDomEvent(formatBar, "mousedown", (event) => event.preventDefault());
+    this.registerDomEvent(formatBar, "mousedown", (event) => {
+      const target = event.target as HTMLElement | null;
+      if (target && target.closest("input, select, textarea")) return;
+      event.preventDefault();
+    });
     this.registerDomEvent(formatBar, "pointerdown", (event) => event.stopPropagation());
     const addFormat = (label: string, title: string, onClick: () => void): HTMLButtonElement => {
       const button = formatBar.createEl("button", {
@@ -337,6 +442,54 @@ export class NewMindView extends TextFileView {
       swatch.addClass("newmind-format-swatch");
     }
     addFormat("默认色", "恢复默认文字颜色", () => this.applyRichMark({ color: undefined }));
+    for (const { value, label } of HIGHLIGHT_PRESETS) {
+      const swatch = addFormat("", `高亮：${label}`, () => this.applyRichMark({ highlight: value }));
+      swatch.style.background = value;
+      swatch.addClass("newmind-format-swatch", "newmind-format-highlight");
+      swatch.dataset.highlight = value;
+    }
+    const noHighlight = addFormat("无高亮", "清除文字高亮", () => this.applyRichMark({ highlight: undefined }));
+    noHighlight.dataset.highlightReset = "";
+    const spanFamily = formatBar.createEl("select", {
+      cls: "newmind-format-select",
+      attr: { "aria-label": "选中文字字体", title: "选中文字字体（作用于选中的文字；未选则作用于整段）" },
+    });
+    spanFamily.tabIndex = 0;
+    spanFamily.createEl("option", { value: "", text: "字体" });
+    for (const preset of FONT_FAMILY_PRESETS) {
+      spanFamily.createEl("option", { value: preset.value, text: preset.label });
+    }
+    this.formatFontFamilySelectEl = spanFamily;
+    this.registerDomEvent(spanFamily, "change", () => {
+      const value = spanFamily.value;
+      spanFamily.value = "";
+      this.applyRichMark({ fontFamily: value === "" ? undefined : value });
+    });
+    const spanSize = formatBar.createEl("input", {
+      cls: "newmind-format-input",
+      attr: {
+        type: "number",
+        min: String(MIN_FONT_SIZE),
+        max: String(MAX_FONT_SIZE),
+        step: "1",
+        placeholder: "字号",
+        "aria-label": "选中文字字号",
+        title: "选中文字字号（留空恢复继承）",
+      },
+    });
+    spanSize.tabIndex = 0;
+    this.formatFontSizeInputEl = spanSize;
+    this.registerDomEvent(spanSize, "change", () => {
+      const raw = spanSize.value.trim();
+      spanSize.value = "";
+      if (raw === "") {
+        this.applyRichMark({ fontSize: undefined });
+        return;
+      }
+      const value = normalizeFontSize(Number(raw));
+      if (value === undefined) return;
+      this.applyRichMark({ fontSize: value });
+    });
     for (const [align, label, title] of [
       ["left", "左", "左对齐"],
       ["center", "中", "居中"],
@@ -354,6 +507,17 @@ export class NewMindView extends TextFileView {
 
     this.buildInspector(canvas);
     this.buildFindBar(canvas);
+    this.outlinePanel = new OutlinePanel({
+      getStore: () => this.store,
+      execute: (command) => this.executeFromOutline(command),
+      reveal: (id) => this.revealTopic(id),
+      commitPendingEdit: () => {
+        if (this.editingId) this.commitEdit();
+      },
+      close: () => this.setOutlineOpen(false),
+    });
+    main.appendChild(this.outlinePanel.el);
+    this.outlinePanel.setVisible(this.outlineOpen);
 
     this.buildBanner(root);
     this.buildErrorPanel(root);
@@ -409,6 +573,8 @@ export class NewMindView extends TextFileView {
 
   protected async onClose(): Promise<void> {
     this.hideDragCard();
+    this.outlinePanel?.dispose();
+    this.outlinePanel = null;
     this.rootEl?.remove();
     this.rootEl = null;
     this.svgEl = null;
@@ -426,6 +592,7 @@ export class NewMindView extends TextFileView {
     this.diskText = "";
     this.editingId = null;
     this.hoveredId = null;
+    this.selectedAux = null;
     this.viewport = { scale: 1, x: 0, y: 0 };
     this.svgEl?.replaceChildren();
     this.setEditorVisible(false);
@@ -433,6 +600,9 @@ export class NewMindView extends TextFileView {
     if (this.inspectorEl) this.inspectorEl.hidden = true;
     this.showBanner(null);
     this.showError(null);
+    this.outlinePanel?.resetForNewDocument();
+    this.resetFindCriteria();
+    if (this.findBarEl) this.findBarEl.hidden = true;
     this.updateStatus();
   }
 
@@ -452,6 +622,9 @@ export class NewMindView extends TextFileView {
       this.viewport = { scale: 1, x: 0, y: 0 };
       this.showBanner(null);
       this.showError(null);
+      this.outlinePanel?.resetForNewDocument();
+      this.resetFindCriteria();
+      if (this.findBarEl) this.findBarEl.hidden = true;
     }
 
     if (this.store) {
@@ -679,17 +852,22 @@ export class NewMindView extends TextFileView {
 
   private render(): void {
     this.renderSheetTabs();
+    this.syncFindState();
     const store = this.store;
     if (!store) {
       this.svgEl?.replaceChildren();
       if (this.formatBarEl) this.formatBarEl.hidden = true;
       if (this.inspectorEl) this.inspectorEl.hidden = true;
+      this.outlinePanel?.sync();
       this.updateStatus();
       return;
     }
     // 拖动中整张图保持静止：场景永远画存储里的文档，不再跑"假设松手"的临时布局。
     const document = store.getState().document;
-    this.layout = layoutChart(document, this.measureText);
+    const layoutDocument = this.findVisibleIds
+      ? isolateDocument(document, this.findVisibleIds)
+      : document;
+    this.layout = layoutChart(layoutDocument, this.measureText);
     if (this.needsInitialFit && (this.canvasEl?.clientWidth ?? 0) > 0 && (this.canvasEl?.clientHeight ?? 0) > 0) {
       this.needsInitialFit = false;
       this.fitViewport();
@@ -706,8 +884,15 @@ export class NewMindView extends TextFileView {
       editingId: this.editingId,
       dropIndicator: this.dragIndicator,
       marquee: this.marqueeRect(),
-      dimmedIds: this.findDimmedIds(),
       selectedRelationshipId: this.selectedRelationshipId,
+      selectedAux:
+        this.selectedAux && this.selectedAux.kind !== "relationship"
+          ? {
+              kind: this.selectedAux.kind,
+              id: this.selectedAux.id,
+              ...(this.selectedAux.parentId === undefined ? {} : { parentId: this.selectedAux.parentId }),
+            }
+          : null,
       draggedIds: activeDragIds,
       ghostIds: dragGhostIds,
     });
@@ -723,6 +908,7 @@ export class NewMindView extends TextFileView {
     this.positionFormatBar();
     this.syncInspector();
     this.syncEditor();
+    this.outlinePanel?.sync();
     this.updateStatus();
   }
 
@@ -802,6 +988,11 @@ export class NewMindView extends TextFileView {
       this.statusEl.textContent = "有未解决的磁盘冲突";
       return;
     }
+    if (this.selectedAux) {
+      const label = this.auxKindLabel(this.selectedAux.kind);
+      this.statusEl.textContent = `${label}已选中 · Enter 或双击编辑 · Delete 删除`;
+      return;
+    }
     const payload = serializeNewMindMarkdown(this.store.getState().document);
     const count = this.allNodes().length;
     this.statusEl.textContent = `${payload === this.baseline ? "已保存" : "未保存的更改"} · ${count} 个主题`;
@@ -812,6 +1003,7 @@ export class NewMindView extends TextFileView {
     const store = this.store;
     if (!store) return null;
     if (this.editingId) this.commitEdit();
+    if (command.type === "select") this.selectedAux = null;
     if (command.type !== "select") this.selectedIds.clear();
     const result = store.execute(command);
     if (result.changed) {
@@ -850,14 +1042,10 @@ export class NewMindView extends TextFileView {
   }
 
   private applyAlign(align: "left" | "center" | "right"): void {
-    const target = this.editableStyleTarget();
-    if (!target) return;
     this.setStyleFields({ align });
   }
 
   private resetAlign(): void {
-    const target = this.editableStyleTarget();
-    if (!target) return;
     this.resetStyleField("align");
   }
 
@@ -873,34 +1061,105 @@ export class NewMindView extends TextFileView {
     return null;
   }
 
-  private editableStyleTarget(): NewMindNode | null {
+  /** 当前样式操作目标：多选时是全部已选主题，否则是主选主题；选中关系线时不适用。 */
+  private styleTargets(): NewMindNode[] {
     const store = this.store;
-    if (!store) return null;
-    const id = store.getState().selectedId;
-    if (this.selectedRelationshipId) return null;
-    if (this.selectedIds.size > 1) return null;
-    if (this.selectedIds.size === 1 && !this.selectedIds.has(id)) return null;
-    return this.findTopicById(id);
+    if (!store || this.selectedRelationshipId) return [];
+    const primaryId = store.getState().selectedId;
+    const ids = this.selectedIds.size > 0 ? [...this.selectedIds] : [primaryId];
+    if (ids.length > 1 && ids.includes(primaryId)) {
+      ids.splice(ids.indexOf(primaryId), 1);
+      ids.unshift(primaryId);
+    }
+    const targets: NewMindNode[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const target = this.findTopicById(id);
+      if (!target) continue;
+      seen.add(id);
+      targets.push(target);
+    }
+    return targets;
   }
 
-  private setStyleFields(patch: TopicStyle): void {
+  private styleTargetIds(): string[] {
+    return this.styleTargets().map((target) => target.id);
+  }
+
+  private setStyleFields(patch: TopicStylePatch): void {
     const store = this.store;
-    const target = this.editableStyleTarget();
-    if (!store || !target) return;
-    store.execute({ type: "patch-topic", id: target.id, patch: { style: patch } });
+    const ids = this.styleTargetIds();
+    if (!store || ids.length === 0) return;
+    store.execute({ type: "patch-styles", ids, patch });
     this.render();
   }
 
   private resetStyleField(field: keyof TopicStyle): void {
     const store = this.store;
-    const target = this.editableStyleTarget();
-    if (!store || !target) return;
-    store.execute({
-      type: "patch-topic",
-      id: target.id,
-      patch: { style: { [field]: undefined } as TopicStyle },
-    });
+    const ids = this.styleTargetIds();
+    if (!store || ids.length === 0) return;
+    const patch = { [field]: null } as TopicStylePatch;
+    store.execute({ type: "patch-styles", ids, patch });
     this.render();
+  }
+
+  private clearStyle(): void {
+    const store = this.store;
+    const ids = this.styleTargetIds();
+    if (!store || ids.length === 0) return;
+    store.execute({ type: "patch-styles", ids, patch: null });
+    this.render();
+  }
+
+  /** 把快速样式预设合并到当前主选或全部选中主题；一次动作只记一条撤销记录。 */
+  applyQuickStyle(presetId: string): void {
+    const store = this.store;
+    const ids = this.styleTargetIds();
+    if (!store || ids.length === 0) return;
+    store.execute({ type: "quick-style", ids, presetId });
+    this.render();
+  }
+
+  /** 复制主选主题的显式样式快照；未设置任何显式字段时也复制（空快照代表默认外观）。 */
+  copyStyle(): void {
+    const store = this.store;
+    if (!store) return;
+    const target = this.findTopicById(store.getState().selectedId);
+    if (!target) return;
+    this.styleClipboard = canonicalTopicStyle(target.style);
+    const label = target.text.split("\n")[0] || target.id;
+    new Notice(`已复制「${label}」的样式。`);
+    this.render();
+  }
+
+  /** 把剪贴板中的样式快照粘贴到当前主选或全部选中主题；每个目标拿到独立副本。 */
+  pasteStyle(): void {
+    const store = this.store;
+    const ids = this.styleTargetIds();
+    if (!store || ids.length === 0) return;
+    if (this.styleClipboard === null) {
+      new Notice("先复制一个主题的样式。");
+      return;
+    }
+    store.execute({ type: "paste-style", ids, style: this.styleClipboard });
+    this.render();
+    new Notice(`已粘贴样式到 ${ids.length} 个主题。`);
+  }
+
+  /** 把主选主题的显式样式更新到同层兄弟或整棵子树；一次动作只记一条撤销记录。 */
+  updateStyle(scope: StyleScope): void {
+    const store = this.store;
+    if (!store) return;
+    const sourceId = store.getState().selectedId;
+    if (!this.findTopicById(sourceId)) return;
+    const result = store.execute({ type: "update-style", id: sourceId, scope });
+    if (!result.changed) return;
+    this.render();
+    const count = resolveStyleScopeIds(store.getState().document, sourceId, scope).length;
+    new Notice(
+      scope === "same-level" ? `已将样式更新到 ${count} 个同层主题。` : `已将样式更新到 ${count} 个主题的子树。`,
+    );
   }
 
   private positionFormatBar(): void {
@@ -909,7 +1168,7 @@ export class NewMindView extends TextFileView {
     if (!bar || !canvas) return;
     const store = this.store;
     const node = store ? this.layout?.nodeById.get(store.getState().selectedId) : null;
-    if (!node || this.error) {
+    if (!node || this.error || this.selectedAux) {
       bar.hidden = true;
       return;
     }
@@ -1118,6 +1377,63 @@ export class NewMindView extends TextFileView {
     styleSection.hidden = true;
     this.styleSectionEl = styleSection;
     styleSection.createDiv({ cls: "newmind-inspector-label", text: "主题样式" });
+    const selectionHint = styleSection.createDiv({ cls: "newmind-style-selection-hint" });
+    selectionHint.setAttribute("data-style-selection-hint", "");
+    selectionHint.hidden = true;
+    this.styleSelectionHintEl = selectionHint;
+
+    const quickHeading = styleSection.createDiv({ cls: "newmind-inspector-hint newmind-style-subheading", text: "快速样式" });
+    quickHeading.dataset.styleSubheading = "quick-style";
+    const quickGrid = styleSection.createDiv({ cls: "newmind-quick-style-grid" });
+    for (const preset of QUICK_STYLE_PRESETS) {
+      const button = quickGrid.createEl("button", {
+        cls: "newmind-quick-style",
+        text: preset.label,
+        attr: {
+          type: "button",
+          title: `快速样式：${preset.label}（${preset.description}）`,
+          "aria-label": `快速样式：${preset.label}`,
+          "data-quick-style": preset.id,
+        },
+      });
+      if (preset.style.fill) button.style.background = preset.style.fill;
+      if (preset.style.textColor) button.style.color = preset.style.textColor;
+      if (preset.style.borderColor) button.style.borderColor = preset.style.borderColor;
+      if (preset.style.shape === "rect") button.style.borderRadius = "2px";
+      this.quickStyleButtons.set(preset.id, button);
+      this.registerDomEvent(button, "click", (event) => {
+        event.preventDefault();
+        this.applyQuickStyle(preset.id);
+      });
+    }
+
+    const actions = styleSection.createDiv({ cls: "newmind-style-actions" });
+    const addStyleAction = (
+      action: "copy" | "paste" | "update-same-level" | "update-subtree",
+      label: string,
+      title: string,
+      onClick: () => void,
+    ): HTMLButtonElement => {
+      const button = actions.createEl("button", {
+        cls: "newmind-inspector-button",
+        text: label,
+        attr: { type: "button", title, "aria-label": label, "data-style-action": action },
+      });
+      this.styleActionButtons.set(action, button);
+      this.registerDomEvent(button, "click", (event) => {
+        event.preventDefault();
+        onClick();
+      });
+      return button;
+    };
+    addStyleAction("copy", "复制样式", "复制主选主题的显式样式快照", () => this.copyStyle());
+    addStyleAction("paste", "粘贴样式", "把复制的显式样式作为独立副本粘贴到选中主题", () => this.pasteStyle());
+    addStyleAction("update-same-level", "更新到同层", "把主选主题的显式样式更新到同层兄弟", () =>
+      this.updateStyle("same-level"),
+    );
+    addStyleAction("update-subtree", "更新到子树", "把主选主题的显式样式更新到整棵子树", () =>
+      this.updateStyle("subtree"),
+    );
 
     const addColorRow = (
       field: "fill" | "textColor" | "borderColor",
@@ -1162,7 +1478,8 @@ export class NewMindView extends TextFileView {
       this.styleColorPinButtons.set(field, pin);
       this.registerDomEvent(pin, "click", (event) => {
         event.preventDefault();
-        const target = this.editableStyleTarget();
+        const targets = this.styleTargets();
+        const target = targets.length === 1 ? targets[0] : null;
         const layoutNode = target ? this.layout?.nodeById.get(target.id) : null;
         if (!target || !layoutNode) return;
         const value = field === "fill" ? layoutNode.fill : field === "textColor" ? layoutNode.textColor : layoutNode.borderColor;
@@ -1241,6 +1558,141 @@ export class NewMindView extends TextFileView {
       this.resetStyleField("borderWidth");
     });
 
+    const fontHeading = styleSection.createDiv({ cls: "newmind-inspector-hint newmind-style-subheading", text: "字体" });
+    fontHeading.dataset.styleSubheading = "font";
+
+    const familyRow = styleSection.createDiv({ cls: "newmind-inspector-row newmind-style-row" });
+    familyRow.createSpan({ cls: "newmind-inspector-hint newmind-style-label", text: "字体" });
+    const familySelect = familyRow.createEl("select", {
+      cls: "newmind-inspector-select newmind-style-select",
+      attr: {
+        "aria-label": "主题字体",
+        title: "主题字体（未设置时跟随全局主题）",
+        "data-style-field": "fontFamily",
+      },
+    });
+    familySelect.createEl("option", { value: "", text: "默认（继承）" });
+    for (const preset of FONT_FAMILY_PRESETS) {
+      familySelect.createEl("option", { value: preset.value, text: preset.label });
+    }
+    this.styleFontFamilySelectEl = familySelect;
+    this.registerDomEvent(familySelect, "change", () => {
+      const value = familySelect.value;
+      if (value === "__mixed__") return;
+      if (value === "") this.resetStyleField("fontFamily");
+      else this.setStyleFields({ fontFamily: value });
+    });
+    const familyState = familyRow.createSpan({ cls: "newmind-style-state" });
+    familyState.dataset.styleState = "fontFamily";
+    this.styleFontFamilyStateEl = familyState;
+    const familyReset = familyRow.createEl("button", {
+      cls: "newmind-inspector-button newmind-style-button",
+      text: "恢复默认",
+      attr: {
+        type: "button",
+        title: "恢复默认主题字体",
+        "aria-label": "恢复默认主题字体",
+        "data-style-reset": "fontFamily",
+      },
+    });
+    familyReset.disabled = true;
+    this.styleFontFamilyResetEl = familyReset;
+    this.registerDomEvent(familyReset, "click", (event) => {
+      event.preventDefault();
+      this.resetStyleField("fontFamily");
+    });
+
+    const styleSizeRow = styleSection.createDiv({ cls: "newmind-inspector-row newmind-style-row" });
+    styleSizeRow.createSpan({ cls: "newmind-inspector-hint newmind-style-label", text: "字号" });
+    const styleSizeInput = styleSizeRow.createEl("input", {
+      cls: "newmind-inspector-input newmind-style-width-input",
+      attr: {
+        type: "number",
+        min: String(MIN_FONT_SIZE),
+        max: String(MAX_FONT_SIZE),
+        step: "1",
+        inputmode: "numeric",
+        placeholder: "默认",
+        "aria-label": "主题字号",
+        title: `主题字号（${MIN_FONT_SIZE}–${MAX_FONT_SIZE} px，未设置时跟随层级默认）`,
+        "data-style-field": "fontSize",
+      },
+    });
+    this.styleFontSizeInputEl = styleSizeInput;
+    this.registerDomEvent(styleSizeInput, "change", () => {
+      const raw = styleSizeInput.value.trim();
+      if (raw === "") {
+        this.resetStyleField("fontSize");
+        return;
+      }
+      const value = normalizeFontSize(Number(raw));
+      if (value === undefined) {
+        this.render();
+        return;
+      }
+      this.setStyleFields({ fontSize: value });
+    });
+    const styleSizeState = styleSizeRow.createSpan({ cls: "newmind-style-state" });
+    styleSizeState.dataset.styleState = "fontSize";
+    this.styleFontSizeStateEl = styleSizeState;
+    const styleSizeReset = styleSizeRow.createEl("button", {
+      cls: "newmind-inspector-button newmind-style-button",
+      text: "恢复默认",
+      attr: {
+        type: "button",
+        title: "恢复默认主题字号",
+        "aria-label": "恢复默认主题字号",
+        "data-style-reset": "fontSize",
+      },
+    });
+    styleSizeReset.disabled = true;
+    this.styleFontSizeResetEl = styleSizeReset;
+    this.registerDomEvent(styleSizeReset, "click", (event) => {
+      event.preventDefault();
+      this.resetStyleField("fontSize");
+    });
+
+    const weightRow = styleSection.createDiv({ cls: "newmind-inspector-row newmind-style-row" });
+    weightRow.createSpan({ cls: "newmind-inspector-hint newmind-style-label", text: "字重" });
+    const weightSelect = weightRow.createEl("select", {
+      cls: "newmind-inspector-select newmind-style-select",
+      attr: {
+        "aria-label": "主题字重",
+        title: "主题字重（未设置时跟随层级默认）",
+        "data-style-field": "fontWeight",
+      },
+    });
+    weightSelect.createEl("option", { value: "", text: "默认（继承）" });
+    for (const preset of FONT_WEIGHT_PRESETS) {
+      weightSelect.createEl("option", { value: String(preset.value), text: preset.label });
+    }
+    this.styleFontWeightSelectEl = weightSelect;
+    this.registerDomEvent(weightSelect, "change", () => {
+      const value = weightSelect.value;
+      if (value === "__mixed__") return;
+      if (value === "") this.resetStyleField("fontWeight");
+      else this.setStyleFields({ fontWeight: Number(value) });
+    });
+    const weightState = weightRow.createSpan({ cls: "newmind-style-state" });
+    weightState.dataset.styleState = "fontWeight";
+    this.styleFontWeightStateEl = weightState;
+    const weightReset = weightRow.createEl("button", {
+      cls: "newmind-inspector-button newmind-style-button",
+      text: "恢复默认",
+      attr: {
+        type: "button",
+        title: "恢复默认主题字重",
+        "aria-label": "恢复默认主题字重",
+        "data-style-reset": "fontWeight",
+      },
+    });
+    weightReset.disabled = true;
+    this.styleFontWeightResetEl = weightReset;
+    this.registerDomEvent(weightReset, "click", (event) => {
+      event.preventDefault();
+      this.resetStyleField("fontWeight");
+    });
+
     const shapeHeading = styleSection.createDiv({ cls: "newmind-inspector-hint newmind-style-subheading", text: "形状" });
     shapeHeading.dataset.styleSubheading = "shape";
     const shapeRow = styleSection.createDiv({ cls: "newmind-style-shapes" });
@@ -1302,10 +1754,7 @@ export class NewMindView extends TextFileView {
     this.styleClearButtonEl = clear;
     this.registerDomEvent(clear, "click", (event) => {
       event.preventDefault();
-      const target = this.editableStyleTarget();
-      if (!target || !this.store || !target.style) return;
-      this.store.execute({ type: "patch-topic", id: target.id, patch: { style: null } });
-      this.render();
+      this.clearStyle();
     });
   }
 
@@ -1321,7 +1770,7 @@ export class NewMindView extends TextFileView {
       attr: { type: "search", placeholder: "查找主题或备注", "aria-label": "查找主题或备注" },
     });
     this.findCountEl = bar.createSpan({ cls: "newmind-find-count", text: "0/0" });
-    const addButton = (label: string, title: string, onClick: () => void): void => {
+    const addButton = (label: string, title: string, onClick: () => void): HTMLButtonElement => {
       const button = bar.createEl("button", {
         cls: "newmind-find-button",
         text: label,
@@ -1331,7 +1780,37 @@ export class NewMindView extends TextFileView {
         event.preventDefault();
         onClick();
       });
+      return button;
     };
+
+    this.findCaseEl = addButton("Aa", "区分大小写", () => {
+      this.findCaseSensitive = !this.findCaseSensitive;
+      this.syncFindOptionButtons();
+      this.refreshFind(true);
+    });
+    this.findCaseEl.addClass("newmind-find-toggle");
+    this.findCaseEl.setAttribute("aria-pressed", "false");
+    this.findWholeWordEl = addButton("全词", "全词匹配（按 Unicode 字母/数字/下划线分词）", () => {
+      this.findWholeWord = !this.findWholeWord;
+      this.syncFindOptionButtons();
+      this.refreshFind(true);
+    });
+    this.findWholeWordEl.addClass("newmind-find-toggle");
+    this.findWholeWordEl.setAttribute("aria-pressed", "false");
+
+    this.findScopeEl = bar.createEl("select", {
+      cls: "newmind-find-select",
+      attr: { title: "查找/替换范围", "aria-label": "查找范围" },
+    });
+    for (const [value, text] of [
+      ["all", "全部范围"],
+      ["topic", "仅主题"],
+      ["note", "仅备注"],
+    ] as const) {
+      this.findScopeEl.createEl("option", { value, text });
+    }
+    this.registerDomEvent(this.findScopeEl, "change", () => this.refreshFind(true));
+
     addButton("上一个", "上一个匹配", () => this.jumpFind(-1));
     addButton("下一个", "下一个匹配", () => this.jumpFind(1));
     this.replaceInputEl = bar.createEl("input", {
@@ -1339,11 +1818,62 @@ export class NewMindView extends TextFileView {
       attr: { type: "text", placeholder: "替换为", "aria-label": "替换为" },
     });
     addButton("替换全部", "替换所有匹配", () => this.replaceAll());
+    addButton("显示全部", "清除查找与筛选，返回全图", () => this.showAllTopics());
 
     const filterLabel = bar.createEl("label", { cls: "newmind-find-filter" });
     this.findFilterEl = filterLabel.createEl("input", { attr: { type: "checkbox" } });
-    filterLabel.createSpan({ text: "仅显示匹配分支" });
-    this.registerDomEvent(this.findFilterEl, "change", () => this.refreshFind(false));
+    filterLabel.createSpan({ text: "仅显示匹配" });
+    filterLabel.setAttribute("title", "仅显示匹配主题及其祖先路径，隐藏其余主题");
+    this.registerDomEvent(this.findFilterEl, "change", () => this.refreshFind(true));
+
+    this.findMarkerEl = bar.createEl("select", {
+      cls: "newmind-find-select",
+      attr: { title: "按标记筛选", "aria-label": "按标记筛选" },
+    });
+    this.findMarkerEl.createEl("option", { value: "", text: "标记：不限" });
+    this.findMarkerEl.createEl("option", { value: "__any__", text: "有任何标记" });
+    for (const { group, title } of MARKER_GROUPS) {
+      const options = MARKERS.filter((marker) => marker.group === group);
+      if (options.length === 0) continue;
+      const groupEl = this.findMarkerEl.createEl("optgroup", { attr: { label: title } }) as HTMLOptGroupElement;
+      for (const marker of options) {
+        groupEl.createEl("option", {
+          value: marker.id,
+          text: `${marker.label} ${marker.title}`,
+        });
+      }
+    }
+    this.registerDomEvent(this.findMarkerEl, "change", () => this.refreshFind(true));
+
+    this.findLabelEl = bar.createEl("input", {
+      cls: "newmind-find-input newmind-find-label",
+      attr: {
+        type: "text",
+        placeholder: "标签筛选（逗号分隔）",
+        "aria-label": "按标签筛选",
+        list: "newmind-find-label-list",
+      },
+    });
+    this.findLabelListEl = bar.createEl("datalist", {
+      attr: { id: "newmind-find-label-list" },
+    }) as HTMLDataListElement;
+    this.registerDomEvent(this.findLabelEl, "input", () => this.refreshFind(true));
+
+    this.findTodoEl = bar.createEl("select", {
+      cls: "newmind-find-select",
+      attr: { title: "按待办筛选", "aria-label": "按待办筛选" },
+    });
+    for (const [value, text] of [
+      ["any", "待办：不限"],
+      ["done", "待办：已完成"],
+      ["open", "待办：未完成"],
+      ["has", "有待办"],
+      ["none", "无待办"],
+    ] as const) {
+      this.findTodoEl.createEl("option", { value, text });
+    }
+    this.registerDomEvent(this.findTodoEl, "change", () => this.refreshFind(true));
+
     addButton("关闭", "关闭查找", () => this.closeFind());
 
     this.registerDomEvent(this.findInputEl, "input", () => this.refreshFind(true));
@@ -1365,6 +1895,22 @@ export class NewMindView extends TextFileView {
         this.replaceAll();
       }
     });
+
+    const banner = canvas.createDiv({ cls: "newmind-filter-banner" });
+    banner.hidden = true;
+    this.findBannerEl = banner;
+    this.registerDomEvent(banner, "pointerdown", (event) => event.stopPropagation());
+    this.registerDomEvent(banner, "mousedown", (event) => event.stopPropagation());
+    this.findBannerTextEl = banner.createSpan({ cls: "newmind-filter-banner-text" });
+    const showAll = banner.createEl("button", {
+      cls: "newmind-find-button",
+      text: "显示全部",
+      attr: { type: "button", title: "显示全部主题并清除查找与筛选", "aria-label": "显示全部主题" },
+    });
+    this.registerDomEvent(showAll, "click", (event) => {
+      event.preventDefault();
+      this.showAllTopics();
+    });
   }
 
   openFind(): void {
@@ -1378,11 +1924,21 @@ export class NewMindView extends TextFileView {
   openNotesOverview(): void {
     const entries = this.allNodes()
       .filter((node) => (node.note ?? "").trim() !== "")
-      .map((node) => ({ id: node.id, title: node.text.split("\n")[0] ?? node.text, note: node.note ?? "" }));
-    new NotesOverviewModal(this.app, entries, (id) => {
-      this.runCommand({ type: "select", id });
-      this.ensureVisible(id);
-    }).open();
+      .map((node) => ({
+        id: node.id,
+        title: node.text.split("\n")[0] ?? node.text,
+        note: node.note ?? "",
+        markdown: noteMarkdownSource(node.note, node.noteSpans),
+      }));
+    new NotesOverviewModal(
+      this.app,
+      entries,
+      (id) => {
+        this.runCommand({ type: "select", id });
+        this.ensureVisible(id);
+      },
+      this.file?.path ?? "",
+    ).open();
   }
 
   importXMindFile(): void {
@@ -1603,10 +2159,60 @@ export class NewMindView extends TextFileView {
   }
 
   openOutliner(): void {
-    if (!this.store) return;
-    new OutlinerModal(this.app, this.store, () => {
+    if (!this.store || !this.outlinePanel) return;
+    this.setOutlineOpen(true);
+    this.outlinePanel.sync();
+    this.outlinePanel.focusSelectedRow();
+  }
+
+  toggleOutliner(): void {
+    this.setOutlineOpen(!this.outlineOpen);
+  }
+
+  private setOutlineOpen(open: boolean): void {
+    this.outlineOpen = open;
+    this.outlinePanel?.setVisible(open);
+    if (open && this.store) {
+      this.outlinePanel?.sync();
       this.render();
-    }).open();
+    }
+  }
+
+  /** 大纲面板复用画布命令：先提交原地编辑，再走同一个 ChartStore（同一撤销栈与保存链）。 */
+  private executeFromOutline(command: ChartCommand): ChartCommandResult | null {
+    const store = this.store;
+    if (!store) return null;
+    if (this.editingId) this.commitEdit();
+    if (command.type === "select") this.selectedAux = null;
+    else this.selectedIds.clear();
+    const result = store.execute(command);
+    if (result.changed && command.type !== "set-text") {
+      if (!this.dragState && !this.panState) this.ensureVisible(store.getState().selectedId);
+      this.render();
+    }
+    return result;
+  }
+
+  /** 查找/大纲定位：展开折叠的祖先并选中目标主题，让画布上的目标可见。 */
+  private revealTopic(id: string): void {
+    const store = this.store;
+    if (!store) return;
+    const records = collectTopics(store.getState().document);
+    const byId = new Map(records.map((record) => [record.id, record]));
+    const collapsedAncestors: string[] = [];
+    let parentId = byId.get(id)?.parentId ?? null;
+    while (parentId) {
+      if (byId.get(parentId)?.node.collapsed === true) collapsedAncestors.push(parentId);
+      parentId = byId.get(parentId)?.parentId ?? null;
+    }
+    if (collapsedAncestors.length > 0) {
+      this.executeFromOutline({
+        type: "toggle-collapse-many",
+        ids: collapsedAncestors,
+        collapsed: false,
+      });
+    }
+    this.executeFromOutline({ type: "select", id });
   }
 
   startPitch(): void {
@@ -1622,9 +2228,141 @@ export class NewMindView extends TextFileView {
 
   private closeFind(): void {
     if (this.findBarEl) this.findBarEl.hidden = true;
+    this.resetFindCriteria();
+    this.render();
+  }
+
+  private showAllTopics(): void {
+    this.resetFindCriteria();
+    this.render();
+    this.focusCanvas();
+  }
+
+  private syncFindOptionButtons(): void {
+    for (const [button, active] of [
+      [this.findCaseEl, this.findCaseSensitive],
+      [this.findWholeWordEl, this.findWholeWord],
+    ] as const) {
+      if (!button) continue;
+      button.setAttribute("aria-pressed", String(active));
+      button.toggleClass("is-active", active);
+    }
+  }
+
+  private resetFindCriteria(): void {
+    this.findCaseSensitive = false;
+    this.findWholeWord = false;
     this.findMatches = [];
     this.findIndex = -1;
-    this.render();
+    this.findVisibleIds = null;
+    this.findTotalTopics = 0;
+    if (this.findInputEl) this.findInputEl.value = "";
+    if (this.replaceInputEl) this.replaceInputEl.value = "";
+    if (this.findScopeEl) this.findScopeEl.value = "all";
+    if (this.findMarkerEl) this.findMarkerEl.value = "";
+    if (this.findLabelEl) this.findLabelEl.value = "";
+    if (this.findTodoEl) this.findTodoEl.value = "any";
+    if (this.findFilterEl) this.findFilterEl.checked = false;
+    this.syncFindOptionButtons();
+    if (this.findCountEl) this.findCountEl.textContent = "0/0";
+    if (this.findBannerEl) this.findBannerEl.hidden = true;
+    if (this.findBannerTextEl) this.findBannerTextEl.textContent = "";
+  }
+
+  private currentSearchOptions(): SearchOptions {
+    return {
+      query: this.findInputEl?.value ?? "",
+      caseSensitive: this.findCaseSensitive,
+      wholeWord: this.findWholeWord,
+      scope: (this.findScopeEl?.value as SearchScope | undefined) ?? "all",
+    };
+  }
+
+  private currentTopicFilter(): TopicFilter {
+    const markerId = this.findMarkerEl?.value ?? "";
+    return {
+      markerId: markerId === "" ? null : markerId,
+      labels: parseLabelList(this.findLabelEl?.value ?? ""),
+      todo: (this.findTodoEl?.value as TodoFilter | undefined) ?? "any",
+    };
+  }
+
+  /** 每次 render 都从当前文档重算匹配与隔离集合，保证编辑/撤销/切换 Sheet 后筛选不陈旧。 */
+  private syncFindState(): void {
+    const store = this.store;
+    if (!store) {
+      this.findMatches = [];
+      this.findIndex = -1;
+      this.findVisibleIds = null;
+      this.findTotalTopics = 0;
+      this.updateFindCount();
+      this.syncFilterBanner();
+      return;
+    }
+    const records = collectTopics(store.getState().document);
+    this.findTotalTopics = records.length;
+    this.findMatches = matchTopicRecords(
+      records,
+      this.currentSearchOptions(),
+      this.currentTopicFilter(),
+    );
+    if (this.findMatches.length === 0) {
+      this.findIndex = -1;
+    } else if (this.findIndex < 0 || this.findIndex >= this.findMatches.length) {
+      this.findIndex = 0;
+    }
+    const isolate = this.findFilterEl?.checked === true;
+    this.findVisibleIds =
+      isolate && this.findMatches.length > 0
+        ? new Set(visibleIdsForMatches(records, this.findMatches))
+        : null;
+    this.updateFindCount();
+    this.syncFindLabelOptions(records);
+    this.syncFilterBanner();
+  }
+
+  private syncFindLabelOptions(records: ReturnType<typeof collectTopics>): void {
+    const labels = allDocumentLabels(records);
+    const key = labels.join("\u0000");
+    if (key === this.lastFindLabelKey) return;
+    this.lastFindLabelKey = key;
+    const list = this.findLabelListEl;
+    if (!list) return;
+    list.replaceChildren();
+    for (const label of labels) {
+      const option = list.ownerDocument.createElement("option");
+      option.value = label;
+      option.textContent = label;
+      list.appendChild(option);
+    }
+  }
+
+  private updateFindCount(): void {
+    if (!this.findCountEl) return;
+    this.findCountEl.textContent = `${this.findIndex + 1}/${this.findMatches.length}`;
+  }
+
+  private syncFilterBanner(): void {
+    const banner = this.findBannerEl;
+    const text = this.findBannerTextEl;
+    if (!banner || !text) return;
+    const isolate = this.findFilterEl?.checked === true;
+    const active = isolate || hasTopicFilter(this.currentTopicFilter());
+    if (!active) {
+      banner.hidden = true;
+      text.textContent = "";
+      return;
+    }
+    banner.hidden = false;
+    if (this.findMatches.length === 0) {
+      text.textContent = "没有匹配的主题";
+      return;
+    }
+    if (isolate) {
+      text.textContent = `仅显示 ${this.findVisibleIds?.size ?? this.findMatches.length} / ${this.findTotalTopics} 个主题`;
+    } else {
+      text.textContent = `筛选命中 ${this.findMatches.length} / ${this.findTotalTopics} 个主题`;
+    }
   }
 
   private allNodes(): NewMindNode[] {
@@ -1646,69 +2384,47 @@ export class NewMindView extends TextFileView {
   }
 
   private refreshFind(reset: boolean): void {
-    const query = this.findInputEl?.value.trim().toLowerCase() ?? "";
-    if (query === "") {
-      this.findMatches = [];
-      this.findIndex = -1;
-    } else {
-      this.findMatches = this.allNodes()
-        .filter(
-          (node) =>
-            node.text.toLowerCase().includes(query) || (node.note?.toLowerCase().includes(query) ?? false),
-        )
-        .map((node) => node.id);
-      if (reset) this.findIndex = this.findMatches.length > 0 ? 0 : -1;
-      else this.findIndex = Math.min(this.findIndex, this.findMatches.length - 1);
+    this.syncFindState();
+    if (reset) {
+      this.findIndex = this.findMatches.length > 0 ? 0 : -1;
+      this.updateFindCount();
+      if (this.findIndex >= 0) {
+        this.jumpFind(0);
+      }
     }
-    if (this.findCountEl) {
-      this.findCountEl.textContent = `${this.findIndex + 1}/${this.findMatches.length}`;
-    }
-    if (reset && this.findIndex >= 0) this.jumpFind(0);
-    else this.render();
+    this.render();
   }
 
   private jumpFind(delta: number): void {
     if (this.findMatches.length === 0) return;
     this.findIndex = (this.findIndex + delta + this.findMatches.length) % this.findMatches.length;
     const id = this.findMatches[this.findIndex]!;
-    this.runCommand({ type: "select", id });
-    this.ensureVisible(id);
-    if (this.findCountEl) this.findCountEl.textContent = `${this.findIndex + 1}/${this.findMatches.length}`;
+    this.revealTopic(id);
+    this.updateFindCount();
   }
 
   private replaceAll(): void {
     const query = this.findInputEl?.value ?? "";
     const replacement = this.replaceInputEl?.value ?? "";
-    if (query === "") return;
-    const count = this.findMatches.length;
-    this.runCommand({ type: "replace-text", query, replacement });
+    if (query.trim() === "") return;
+    if (this.findMatches.length === 0) {
+      new Notice("没有可替换的匹配。");
+      return;
+    }
+    const search = this.currentSearchOptions();
+    const ids = [...this.findMatches];
+    const count = ids.length;
+    this.runCommand({
+      type: "replace-text",
+      query,
+      replacement,
+      caseSensitive: search.caseSensitive === true,
+      wholeWord: search.wholeWord === true,
+      scope: search.scope ?? "all",
+      ids,
+    });
     this.refreshFind(true);
     new Notice(`已替换 ${count} 个主题中的「${query}」。`);
-  }
-
-  private findDimmedIds(): string[] | undefined {
-    if (this.findFilterEl?.checked !== true || this.findMatches.length === 0) return undefined;
-    const store = this.store;
-    if (!store) return undefined;
-    const parentOf = new Map<string, string>();
-    const record = (node: NewMindNode): void => {
-      for (const child of node.children) {
-        parentOf.set(child.id, node.id);
-        record(child);
-      }
-    };
-    record(store.getState().document.root);
-    const visible = new Set(this.findMatches);
-    for (const id of this.findMatches) {
-      let current: string | undefined = parentOf.get(id);
-      while (current && !visible.has(current)) {
-        visible.add(current);
-        current = parentOf.get(current);
-      }
-    }
-    return this.allNodes()
-      .map((node) => node.id)
-      .filter((id) => !visible.has(id));
   }
 
   private toggleMarker(markerId: string): void {
@@ -1877,6 +2593,7 @@ export class NewMindView extends TextFileView {
     this.selectedIds.clear();
     this.hoveredId = null;
     this.editingId = null;
+    this.selectedAux = null;
     this.needsInitialFit = true;
     this.render();
   }
@@ -1898,6 +2615,10 @@ export class NewMindView extends TextFileView {
   private syncInspector(): void {
     const panel = this.inspectorEl;
     if (!panel) return;
+    if (this.selectedAux) {
+      panel.hidden = true;
+      return;
+    }
     const store = this.store;
     const target = store ? this.findTopicById(store.getState().selectedId) : null;
     if (!target || this.error) {
@@ -1948,51 +2669,97 @@ export class NewMindView extends TextFileView {
   private syncStyleControls(target: NewMindNode | null): void {
     const section = this.styleSectionEl;
     if (!section) return;
-    const layoutNode = target ? this.layout?.nodeById.get(target.id) : null;
-    const editable = Boolean(target && layoutNode && this.editableStyleTarget());
-    const canShow = editable && layoutNode !== null && layoutNode !== undefined;
+    const targets = this.styleTargets();
+    const multiple = targets.length > 1;
+    const primaryTarget = target ?? targets[0] ?? null;
+    const primaryLayout = primaryTarget ? this.layout?.nodeById.get(primaryTarget.id) ?? null : null;
+    const editable = Boolean(targets.length > 0 && primaryTarget && primaryLayout);
+    const canShow = editable && primaryLayout !== null;
     section.hidden = !canShow;
-    const style = target?.style ?? {};
-    const explicitFill = isOpaqueHexColor(style.fill) ? normalizeOpaqueHexColor(style.fill)! : undefined;
-    const explicitText = isOpaqueHexColor(style.textColor) ? normalizeOpaqueHexColor(style.textColor)! : undefined;
-    const explicitBorderColor = isOpaqueHexColor(style.borderColor)
-      ? normalizeOpaqueHexColor(style.borderColor)!
-      : undefined;
-    const explicitBorderWidth =
-      typeof style.borderWidth === "number" && Number.isFinite(style.borderWidth) && style.borderWidth > 0
-        ? style.borderWidth
-        : undefined;
-    const explicitShape = isSupportedTopicShape(style.shape) ? style.shape : undefined;
-    const explicitAlign = isSupportedTopicAlign(style.align) ? style.align : undefined;
-
-    for (const [align, button] of this.alignButtons) {
-      const active = editable && layoutNode?.align === align;
-      button.disabled = !editable;
-      button.toggleClass("is-active", active);
-      button.setAttribute("aria-pressed", active ? "true" : "false");
+    section.dataset.selection = multiple ? "multiple" : "single";
+    if (this.styleSelectionHintEl) {
+      this.styleSelectionHintEl.hidden = !canShow || !multiple;
+      this.styleSelectionHintEl.textContent =
+        canShow && multiple ? `已选 ${targets.length} 个主题，修改会同时应用并只记一步撤销` : "";
     }
-    if (this.alignResetButtonEl) {
-      this.alignResetButtonEl.disabled = !editable || explicitAlign === undefined;
-    }
-
-    if (!canShow || !layoutNode) {
+    if (!canShow || !primaryTarget || !primaryLayout) {
       for (const input of this.styleColorInputs.values()) input.disabled = true;
       for (const input of this.styleColorPinButtons.values()) input.disabled = true;
       for (const button of this.styleColorResetButtons.values()) button.disabled = true;
       if (this.styleBorderWidthInputEl) this.styleBorderWidthInputEl.disabled = true;
       if (this.styleBorderWidthResetEl) this.styleBorderWidthResetEl.disabled = true;
+      if (this.styleFontFamilySelectEl) this.styleFontFamilySelectEl.disabled = true;
+      if (this.styleFontFamilyResetEl) this.styleFontFamilyResetEl.disabled = true;
+      if (this.styleFontSizeInputEl) this.styleFontSizeInputEl.disabled = true;
+      if (this.styleFontSizeResetEl) this.styleFontSizeResetEl.disabled = true;
+      if (this.styleFontWeightSelectEl) this.styleFontWeightSelectEl.disabled = true;
+      if (this.styleFontWeightResetEl) this.styleFontWeightResetEl.disabled = true;
       for (const button of this.styleShapeButtons.values()) button.disabled = true;
       if (this.styleShapeResetEl) this.styleShapeResetEl.disabled = true;
       if (this.styleClearButtonEl) this.styleClearButtonEl.disabled = true;
+      for (const button of this.styleActionButtons.values()) button.disabled = true;
+      for (const button of this.quickStyleButtons.values()) button.disabled = true;
+      for (const button of this.alignButtons.values()) button.disabled = true;
+      if (this.alignResetButtonEl) this.alignResetButtonEl.disabled = true;
       section.dataset.editable = "false";
       return;
     }
     section.hidden = false;
+    const layoutOf = (node: NewMindNode): LayoutNode => this.layout?.nodeById.get(node.id) ?? primaryLayout;
+
+    type Summary<T> = {
+      common: boolean;
+      value: T | undefined;
+      any: boolean;
+      count: number;
+    };
+    function summarize<T>(values: Array<T | undefined>): Summary<T> {
+      const first = values[0];
+      const common = values.every((value) => value === first);
+      const count = values.filter((value) => value !== undefined).length;
+      return { common, value: first, any: count > 0, count };
+    }
+    const mixedText = (summary: { count: number }): string =>
+      `混合（${summary.count}/${targets.length} 已覆盖）`;
+    const explicitState = <T>(summary: Summary<T>): string =>
+      !multiple ? String(summary.value !== undefined) : summary.common ? String(summary.value !== undefined) : "mixed";
+    const explicitColor = (field: "fill" | "textColor" | "borderColor"): Summary<string> =>
+      summarize(
+        targets.map((node) => {
+          const raw = node.style?.[field];
+          return isOpaqueHexColor(raw) ? normalizeOpaqueHexColor(raw)! : undefined;
+        }),
+      );
+    const explicitBorderWidth = summarize(
+      targets.map((node) => {
+        const raw = node.style?.borderWidth;
+        return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : undefined;
+      }),
+    );
+    const explicitShape = summarize(
+      targets.map((node) => (isSupportedTopicShape(node.style?.shape) ? node.style!.shape : undefined)),
+    );
+    const explicitAlign = summarize(
+      targets.map((node) => (isSupportedTopicAlign(node.style?.align) ? node.style!.align : undefined)),
+    );
+    const explicitFamily = summarize(targets.map((node) => normalizeFontFamily(node.style?.fontFamily)));
+    const explicitSize = summarize(targets.map((node) => normalizeFontSize(node.style?.fontSize)));
+    const explicitWeight = summarize(targets.map((node) => normalizeFontWeight(node.style?.fontWeight)));
+
+    for (const [align, button] of this.alignButtons) {
+      const active = targets.every((node) => layoutOf(node).align === align);
+      button.disabled = false;
+      button.toggleClass("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    if (this.alignResetButtonEl) {
+      this.alignResetButtonEl.disabled = !explicitAlign.any;
+    }
 
     const syncColor = (
       field: "fill" | "textColor" | "borderColor",
       label: string,
-      explicit: string | undefined,
+      explicit: Summary<string>,
       effective: string,
     ): void => {
       const input = this.styleColorInputs.get(field);
@@ -2000,72 +2767,201 @@ export class NewMindView extends TextFileView {
       const pin = this.styleColorPinButtons.get(field);
       const reset = this.styleColorResetButtons.get(field);
       const canonical = normalizeOpaqueHexColor(effective) ?? effective.toUpperCase();
-      const stateText = explicit !== undefined ? `已覆盖 · ${explicit}` : `默认 · ${canonical}`;
+      const value = explicit.value;
+      const stateText = !multiple
+        ? value !== undefined
+          ? `已覆盖 · ${value}`
+          : `默认 · ${canonical}`
+        : explicit.common
+          ? value !== undefined
+            ? `已覆盖 · ${value}`
+            : "默认"
+          : mixedText(explicit);
       if (input) {
         input.disabled = false;
-        input.value = (explicit ?? canonical).toLowerCase();
+        input.value = (value ?? canonical).toLowerCase();
         input.title = `${label}：${stateText}。选择颜色将保存为显式覆盖。`;
       }
       if (state) {
         state.textContent = stateText;
-        state.dataset.explicit = String(explicit !== undefined);
+        state.dataset.explicit = explicitState(explicit);
         state.dataset.styleState = field;
       }
       if (pin) {
-        pin.hidden = explicit !== undefined;
-        pin.disabled = explicit !== undefined;
+        pin.hidden = multiple || value !== undefined;
+        pin.disabled = multiple || value !== undefined;
       }
-      if (reset) reset.disabled = explicit === undefined;
+      if (reset) reset.disabled = !explicit.any;
     };
-    syncColor("fill", "填充", explicitFill, layoutNode.fill);
-    syncColor("textColor", "文字", explicitText, layoutNode.textColor);
-    syncColor("borderColor", "边框", explicitBorderColor, layoutNode.borderColor);
+    syncColor("fill", "填充", explicitColor("fill"), primaryLayout.fill);
+    syncColor("textColor", "文字", explicitColor("textColor"), primaryLayout.textColor);
+    syncColor("borderColor", "边框", explicitColor("borderColor"), primaryLayout.borderColor);
 
     const widthInput = this.styleBorderWidthInputEl;
     if (widthInput) {
+      const value = explicitBorderWidth.value;
       widthInput.disabled = false;
       if (document.activeElement !== widthInput) {
-        widthInput.value = explicitBorderWidth !== undefined ? String(explicitBorderWidth) : "";
+        widthInput.value = value !== undefined ? String(value) : "";
       }
-      widthInput.placeholder =
-        explicitBorderWidth !== undefined
-          ? "1–12"
-          : layoutNode.borderEnabled
-            ? `默认 ${DEFAULT_BORDER_WIDTH}`
-            : "无边框";
-      const widthText =
-        explicitBorderWidth !== undefined
-          ? `已覆盖 · ${explicitBorderWidth}`
-          : layoutNode.borderEnabled
+      if (!multiple) {
+        widthInput.placeholder =
+          value !== undefined
+            ? "1–12"
+            : primaryLayout.borderEnabled
+              ? `默认 ${DEFAULT_BORDER_WIDTH}`
+              : "无边框";
+      } else {
+        widthInput.placeholder =
+          explicitBorderWidth.common && value !== undefined
+            ? "1–12"
+            : explicitBorderWidth.any
+              ? "混合"
+              : "默认";
+      }
+      const widthText = !multiple
+        ? value !== undefined
+          ? `已覆盖 · ${value}`
+          : primaryLayout.borderEnabled
             ? `默认 · ${DEFAULT_BORDER_WIDTH}`
-            : "无边框";
+            : "无边框"
+        : explicitBorderWidth.common
+          ? value !== undefined
+            ? `已覆盖 · ${value}`
+            : "默认"
+          : mixedText(explicitBorderWidth);
       if (this.styleBorderWidthStateEl) {
         this.styleBorderWidthStateEl.textContent = widthText;
-        this.styleBorderWidthStateEl.dataset.explicit = String(explicitBorderWidth !== undefined);
+        this.styleBorderWidthStateEl.dataset.explicit = explicitState(explicitBorderWidth);
       }
       if (this.styleBorderWidthResetEl) {
-        this.styleBorderWidthResetEl.disabled = explicitBorderWidth === undefined;
+        this.styleBorderWidthResetEl.disabled = !explicitBorderWidth.any;
       }
+    }
+
+    const ensureOption = (select: HTMLSelectElement, value: string, label: string): void => {
+      if (!Array.from(select.options).some((option) => option.value === value)) {
+        select.createEl("option", { value, text: label });
+      }
+    };
+    const familySelect = this.styleFontFamilySelectEl;
+    if (familySelect) {
+      const value = explicitFamily.value;
+      familySelect.disabled = false;
+      if (!multiple || explicitFamily.common) {
+        if (value !== undefined) ensureOption(familySelect, value, `自定义 · ${value}`);
+        familySelect.value = value ?? "";
+      } else {
+        ensureOption(familySelect, "__mixed__", "混合");
+        familySelect.value = "__mixed__";
+      }
+      if (this.styleFontFamilyStateEl) {
+        this.styleFontFamilyStateEl.textContent = !multiple
+          ? value !== undefined
+            ? `已覆盖 · ${value}`
+            : `默认 · ${primaryLayout.fontFamily}`
+          : explicitFamily.common
+            ? value !== undefined
+              ? `已覆盖 · ${value}`
+              : "默认"
+            : mixedText(explicitFamily);
+        this.styleFontFamilyStateEl.dataset.explicit = explicitState(explicitFamily);
+      }
+      if (this.styleFontFamilyResetEl) this.styleFontFamilyResetEl.disabled = !explicitFamily.any;
+    }
+    const styleSizeInput = this.styleFontSizeInputEl;
+    if (styleSizeInput) {
+      const value = explicitSize.value;
+      styleSizeInput.disabled = false;
+      if (document.activeElement !== styleSizeInput) {
+        styleSizeInput.value = value !== undefined ? String(value) : "";
+      }
+      if (multiple) {
+        styleSizeInput.placeholder = !explicitSize.common && explicitSize.any ? "混合" : "默认";
+      }
+      if (this.styleFontSizeStateEl) {
+        this.styleFontSizeStateEl.textContent = !multiple
+          ? value !== undefined
+            ? `已覆盖 · ${value}`
+            : `默认 · ${Math.round(primaryLayout.fontSize * 10) / 10}`
+          : explicitSize.common
+            ? value !== undefined
+              ? `已覆盖 · ${value}`
+              : "默认"
+            : mixedText(explicitSize);
+        this.styleFontSizeStateEl.dataset.explicit = explicitState(explicitSize);
+      }
+      if (this.styleFontSizeResetEl) this.styleFontSizeResetEl.disabled = !explicitSize.any;
+    }
+    const weightSelect = this.styleFontWeightSelectEl;
+    if (weightSelect) {
+      const value = explicitWeight.value;
+      weightSelect.disabled = false;
+      if (!multiple || explicitWeight.common) {
+        if (value !== undefined) ensureOption(weightSelect, String(value), `自定义 ${value}`);
+        weightSelect.value = value === undefined ? "" : String(value);
+      } else {
+        ensureOption(weightSelect, "__mixed__", "混合");
+        weightSelect.value = "__mixed__";
+      }
+      if (this.styleFontWeightStateEl) {
+        this.styleFontWeightStateEl.textContent = !multiple
+          ? value !== undefined
+            ? `已覆盖 · ${value}`
+            : `默认 · ${primaryLayout.fontWeight}`
+          : explicitWeight.common
+            ? value !== undefined
+              ? `已覆盖 · ${value}`
+              : "默认"
+            : mixedText(explicitWeight);
+        this.styleFontWeightStateEl.dataset.explicit = explicitState(explicitWeight);
+      }
+      if (this.styleFontWeightResetEl) this.styleFontWeightResetEl.disabled = !explicitWeight.any;
     }
 
     const shapeLabels: Record<TopicShape, string> = { rounded: "圆角矩形", rect: "直角矩形", ellipse: "椭圆" };
     for (const [shape, button] of this.styleShapeButtons) {
-      const active = layoutNode.shape === shape;
+      const active = targets.every((node) => layoutOf(node).shape === shape);
       button.disabled = false;
       button.toggleClass("is-active", active);
       button.setAttribute("aria-pressed", active ? "true" : "false");
     }
     if (this.styleShapeStateEl) {
-      this.styleShapeStateEl.textContent =
-        explicitShape !== undefined
-          ? `已覆盖 · ${shapeLabels[explicitShape]}`
-          : `默认 · ${shapeLabels[layoutNode.shape]}`;
-      this.styleShapeStateEl.dataset.explicit = String(explicitShape !== undefined);
+      const shapeValue = explicitShape.value;
+      this.styleShapeStateEl.textContent = !multiple
+        ? shapeValue !== undefined
+          ? `已覆盖 · ${shapeLabels[shapeValue]}`
+          : `默认 · ${shapeLabels[primaryLayout.shape]}`
+        : explicitShape.common
+          ? shapeValue !== undefined
+            ? `已覆盖 · ${shapeLabels[shapeValue]}`
+            : targets.every((node) => layoutOf(node).shape === primaryLayout.shape)
+              ? `默认 · ${shapeLabels[primaryLayout.shape]}`
+              : "混合"
+          : mixedText(explicitShape);
+      this.styleShapeStateEl.dataset.explicit = explicitState(explicitShape);
     }
-    if (this.styleShapeResetEl) this.styleShapeResetEl.disabled = explicitShape === undefined;
+    if (this.styleShapeResetEl) this.styleShapeResetEl.disabled = !explicitShape.any;
     if (this.styleClearButtonEl) {
-      this.styleClearButtonEl.disabled = !target?.style || Object.keys(style).length === 0;
+      this.styleClearButtonEl.disabled = !targets.some(
+        (node) => node.style !== undefined && Object.keys(node.style).length > 0,
+      );
     }
+
+    const copy = this.styleActionButtons.get("copy");
+    if (copy) copy.disabled = false;
+    const paste = this.styleActionButtons.get("paste");
+    if (paste) paste.disabled = this.styleClipboard === null;
+    const sameLevel = this.styleActionButtons.get("update-same-level");
+    if (sameLevel) {
+      const count = this.store
+        ? resolveStyleScopeIds(this.store.getState().document, primaryTarget.id, "same-level").length
+        : 0;
+      sameLevel.disabled = count <= 1;
+    }
+    const subtree = this.styleActionButtons.get("update-subtree");
+    if (subtree) subtree.disabled = false;
+    for (const button of this.quickStyleButtons.values()) button.disabled = false;
     section.dataset.editable = "true";
   }
 
@@ -2125,21 +3021,27 @@ export class NewMindView extends TextFileView {
     const node = this.layout?.nodeById.get(id);
     if (!node) return;
     if (this.editingId) this.commitEdit();
-    const modal = new NoteModal(this.app, this.currentNote(id), (result) => {
-      if (result.action === "save") {
-        store.execute({ type: "set-note", id, note: result.note });
-      } else if (result.action === "delete") {
-        store.execute({ type: "set-note", id, note: "" });
-      }
-      this.focusCanvas();
-    });
+    const modal = new NoteModal(
+      this.app,
+      this.currentNoteSource(id),
+      (result) => {
+        if (result.action === "save") {
+          store.execute({ type: "set-note", id, note: result.note });
+        } else if (result.action === "delete") {
+          store.execute({ type: "set-note", id, note: "" });
+        }
+        this.focusCanvas();
+      },
+      this.file?.path ?? "",
+    );
     modal.open();
   }
 
-  private currentNote(id: string): string {
+  private currentNoteSource(id: string): string {
     const document = this.currentDocument();
     if (!document) return "";
-    return findNode(document.root, id)?.note ?? "";
+    const node = this.findNodeEverywhere(document, id);
+    return noteMarkdownSource(node?.note, node?.noteSpans);
   }
 
   startRelationship(): void {
@@ -2156,6 +3058,229 @@ export class NewMindView extends TextFileView {
     this.render();
   }
 
+  private auxKindLabel(kind: AuxObjectKind): string {
+    switch (kind) {
+      case "relationship":
+        return "关系线";
+      case "boundary":
+        return "外框";
+      case "summary":
+        return "概要";
+      case "callout":
+        return "标注";
+    }
+  }
+
+  private selectAux(selection: { kind: AuxObjectKind; id: string; parentId?: string }): void {
+    this.selectedAux = selection;
+    this.selectedIds.clear();
+    this.relationshipSourceId = null;
+    this.render();
+  }
+
+  private auxSelectionFromTarget(target: Element | null): { kind: AuxObjectKind; id: string; parentId?: string } | null {
+    const callout = target?.closest("[data-callout-id]");
+    if (callout instanceof Element) {
+      const id = callout.getAttribute("data-callout-id");
+      const parentId = callout.getAttribute("data-callout-parent-id") ?? undefined;
+      if (id && parentId) return { kind: "callout", id, parentId };
+    }
+    const summary = target?.closest("[data-summary-id]");
+    if (summary instanceof Element) {
+      const id = summary.getAttribute("data-summary-id");
+      const parentId = summary.getAttribute("data-summary-parent-id") ?? undefined;
+      if (id && parentId) return { kind: "summary", id, parentId };
+    }
+    const boundary = target?.closest("[data-boundary-id]");
+    if (boundary instanceof Element) {
+      const id = boundary.getAttribute("data-boundary-id");
+      if (id) return { kind: "boundary", id };
+    }
+    const relationship = target?.closest("[data-relationship-id]");
+    if (relationship instanceof Element) {
+      const id = relationship.getAttribute("data-relationship-id");
+      if (id) return { kind: "relationship", id };
+    }
+    return null;
+  }
+
+  private auxSnapshot(
+    selection: { kind: AuxObjectKind; id: string; parentId?: string },
+  ): { text: string; style: AuxObjectStyleInput } | null {
+    const document = this.currentDocument();
+    if (!document) return null;
+    const sheet = activeSheet(document);
+    const style: AuxObjectStyleInput = {};
+    if (selection.kind === "relationship") {
+      const relationship = (sheet.relationships ?? []).find((item) => item.id === selection.id);
+      if (!relationship) return null;
+      const source = relationship.style;
+      if (source?.color !== undefined) style.color = source.color;
+      if (source?.width !== undefined) style.width = source.width;
+      const pattern = source?.linePattern ?? (source?.dashed === true ? "dashed" : source?.dashed === false ? "solid" : undefined);
+      if (pattern !== undefined) style.linePattern = pattern;
+      if (source?.arrowStart === true) style.arrowStart = true;
+      if (source?.arrowEnd === true) style.arrowEnd = true;
+      if (source?.textColor !== undefined) style.textColor = source.textColor;
+      if (source?.fontFamily !== undefined) style.fontFamily = source.fontFamily;
+      if (source?.fontSize !== undefined) style.fontSize = source.fontSize;
+      if (source?.fontWeight !== undefined) style.fontWeight = source.fontWeight;
+      return { text: relationship.text ?? "", style };
+    }
+    if (selection.kind === "boundary") {
+      const boundary = (sheet.boundaries ?? []).find((item) => item.id === selection.id);
+      if (!boundary) return null;
+      const source = boundary.style;
+      if (source?.color !== undefined) style.color = source.color;
+      if (source?.fill !== undefined) style.fill = source.fill;
+      if (source?.width !== undefined) style.width = source.width;
+      const pattern = source?.linePattern ?? (source?.dashed === true ? "dashed" : source?.dashed === false ? "solid" : undefined);
+      if (pattern !== undefined) style.linePattern = pattern;
+      if (source?.textColor !== undefined) style.textColor = source.textColor;
+      if (source?.fontFamily !== undefined) style.fontFamily = source.fontFamily;
+      if (source?.fontSize !== undefined) style.fontSize = source.fontSize;
+      if (source?.fontWeight !== undefined) style.fontWeight = source.fontWeight;
+      return { text: boundary.text ?? "", style };
+    }
+    if (selection.kind === "summary") {
+      const parent = selection.parentId ? this.findTopicById(selection.parentId) : null;
+      const summary: TopicSummary | undefined = parent?.summaries?.find((item) => item.id === selection.id);
+      if (!summary) return null;
+      const source = summary.style;
+      if (source?.color !== undefined) style.color = source.color;
+      if (source?.fill !== undefined) style.fill = source.fill;
+      if (source?.width !== undefined) style.width = source.width;
+      const pattern = source?.linePattern ?? (source?.dashed === true ? "dashed" : source?.dashed === false ? "solid" : undefined);
+      if (pattern !== undefined) style.linePattern = pattern;
+      if (source?.textColor !== undefined) style.textColor = source.textColor;
+      if (source?.fontFamily !== undefined) style.fontFamily = source.fontFamily;
+      if (source?.fontSize !== undefined) style.fontSize = source.fontSize;
+      if (source?.fontWeight !== undefined) style.fontWeight = source.fontWeight;
+      return { text: summary.text, style };
+    }
+    const parent = selection.parentId ? this.findTopicById(selection.parentId) : null;
+    const callout = parent?.callout;
+    if (!callout || callout.id !== selection.id) return null;
+    const source = callout.style;
+    if (source?.borderColor !== undefined) style.color = source.borderColor;
+    if (source?.fill !== undefined) style.fill = source.fill;
+    if (source?.borderWidth !== undefined) style.width = source.borderWidth;
+    if (source?.textColor !== undefined) style.textColor = source.textColor;
+    if (source?.fontFamily !== undefined) style.fontFamily = source.fontFamily;
+    if (source?.fontSize !== undefined) style.fontSize = source.fontSize;
+    if (source?.fontWeight !== undefined) style.fontWeight = source.fontWeight;
+    return { text: callout.text, style };
+  }
+
+  private openAuxEditor(selection = this.selectedAux): void {
+    if (!selection) return;
+    const initial = this.auxSnapshot(selection);
+    if (!initial) return;
+    new AuxObjectModal(this.app, selection.kind, initial, (value) => {
+      if (value) this.applyAuxEdit(selection, value);
+    }).open();
+  }
+
+  private applyAuxEdit(
+    selection: { kind: AuxObjectKind; id: string; parentId?: string },
+    value: AuxObjectEditorValue,
+  ): void {
+    const style = value.style;
+    if (selection.kind === "relationship") {
+      const patch: ObjectStylePatch<LineStyle> = {
+        color: style.color ?? null,
+        width: style.width ?? null,
+        linePattern: style.linePattern ?? null,
+        dashed: null,
+        arrowStart: style.arrowStart === true ? true : null,
+        arrowEnd: style.arrowEnd === true ? true : null,
+        textColor: style.textColor ?? null,
+        fontFamily: style.fontFamily ?? null,
+        fontSize: style.fontSize ?? null,
+        fontWeight: style.fontWeight ?? null,
+      };
+      this.runCommand({ type: "update-relationship", id: selection.id, text: value.text, style: patch });
+      return;
+    }
+    if (selection.kind === "boundary") {
+      const patch: ObjectStylePatch<BoundaryStyle> = {
+        color: style.color ?? null,
+        fill: style.fill ?? null,
+        width: style.width ?? null,
+        linePattern: style.linePattern ?? null,
+        dashed: null,
+        textColor: style.textColor ?? null,
+        fontFamily: style.fontFamily ?? null,
+        fontSize: style.fontSize ?? null,
+        fontWeight: style.fontWeight ?? null,
+      };
+      this.runCommand({ type: "update-boundary", id: selection.id, text: value.text, style: patch });
+      return;
+    }
+    if (selection.kind === "summary") {
+      if (!selection.parentId) return;
+      const patch: ObjectStylePatch<SummaryStyle> = {
+        color: style.color ?? null,
+        fill: style.fill ?? null,
+        width: style.width ?? null,
+        linePattern: style.linePattern ?? null,
+        dashed: null,
+        textColor: style.textColor ?? null,
+        fontFamily: style.fontFamily ?? null,
+        fontSize: style.fontSize ?? null,
+        fontWeight: style.fontWeight ?? null,
+      };
+      this.runCommand({
+        type: "update-summary",
+        parentId: selection.parentId,
+        id: selection.id,
+        text: value.text,
+        style: patch,
+      });
+      return;
+    }
+    if (!selection.parentId) return;
+    const patch: TopicStylePatch = {
+      fill: style.fill ?? null,
+      borderColor: style.color ?? null,
+      borderWidth: style.width ?? null,
+      textColor: style.textColor ?? null,
+      fontFamily: style.fontFamily ?? null,
+      fontSize: style.fontSize ?? null,
+      fontWeight: style.fontWeight ?? null,
+    };
+    this.runCommand({
+      type: "update-callout",
+      parentId: selection.parentId,
+      text: value.text,
+      style: patch,
+    });
+  }
+
+  private removeSelectedAux(): void {
+    const selection = this.selectedAux;
+    if (!selection) return;
+    this.selectedAux = null;
+    switch (selection.kind) {
+      case "relationship":
+        this.runCommand({ type: "remove-relationship", id: selection.id });
+        return;
+      case "boundary":
+        this.runCommand({ type: "remove-boundary", id: selection.id });
+        return;
+      case "summary":
+        if (selection.parentId) {
+          this.runCommand({ type: "remove-summary", parentId: selection.parentId, id: selection.id });
+        }
+        return;
+      case "callout":
+        if (selection.parentId) {
+          this.runCommand({ type: "remove-callout", parentId: selection.parentId });
+        }
+        return;
+    }
+  }
+
   addBoundary(): void {
     const store = this.store;
     if (!store) return;
@@ -2167,7 +3292,7 @@ export class NewMindView extends TextFileView {
     const store = this.store;
     if (!store) return;
     const id = store.getState().selectedId;
-    const node = findNode(store.getState().document.root, id);
+    const node = this.findTopicById(id);
     if (!node || node.children.length === 0) {
       new Notice("概要需要主题至少有一个子主题。");
       return;
@@ -2215,7 +3340,7 @@ export class NewMindView extends TextFileView {
     const store = this.store;
     if (!store) return;
     const id = store.getState().selectedId;
-    const node = findNode(store.getState().document.root, id);
+    const node = this.findTopicById(id);
     const summary = node?.summaries?.[0];
     if (summary) this.runCommand({ type: "remove-summary", parentId: id, id: summary.id });
   }
@@ -2238,10 +3363,41 @@ export class NewMindView extends TextFileView {
     if (this.editingId) this.commitEdit();
     const canvas = this.canvasEl;
     if (!canvas) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const auxSelection = this.auxSelectionFromTarget(target);
+    if (auxSelection) {
+      this.selectAux(auxSelection);
+      const auxMenu = new Menu();
+      const label = this.auxKindLabel(auxSelection.kind);
+      auxMenu.addItem((item) =>
+        item.setTitle(`编辑${label}…`).setIcon("pencil").onClick(() => this.openAuxEditor()),
+      );
+      auxMenu.addItem((item) =>
+        item.setTitle(`删除${label}`).setIcon("trash").onClick(() => this.removeSelectedAux()),
+      );
+      auxMenu.showAtMouseEvent(event);
+      return;
+    }
     const rect = canvas.getBoundingClientRect();
     const id = this.nodeIdAt(event.clientX - rect.left, event.clientY - rect.top);
-    if (id) this.runCommand({ type: "select", id });
+    if (id) {
+      this.selectedAux = null;
+      this.runCommand({ type: "select", id });
+    }
     const menu = new Menu();
+    menu.addItem((item) =>
+      item.setTitle("复制样式").setIcon("copy").onClick(() => this.copyStyle()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("粘贴样式").setIcon("clipboard-paste").onClick(() => this.pasteStyle()),
+    );
+    menu.addItem((item) =>
+      item.setTitle("更新样式到同层主题").setIcon("list-tree").onClick(() => this.updateStyle("same-level")),
+    );
+    menu.addItem((item) =>
+      item.setTitle("更新样式到子树主题").setIcon("git-fork").onClick(() => this.updateStyle("subtree")),
+    );
+    menu.addSeparator();
     menu.addItem((item) =>
       item.setTitle("添加关系线").setIcon("git-branch").onClick(() => this.startRelationship()),
     );
@@ -2518,13 +3674,10 @@ export class NewMindView extends TextFileView {
       return;
     }
 
-    const relationshipTarget = target?.closest("[data-relationship-id]");
-    if (relationshipTarget instanceof Element) {
-      const relationshipId = relationshipTarget.getAttribute("data-relationship-id");
-      if (relationshipId) {
-        event.preventDefault();
-        this.selectRelationship(relationshipId);
-      }
+    const auxSelection = this.auxSelectionFromTarget(target);
+    if (auxSelection) {
+      event.preventDefault();
+      this.selectAux(auxSelection);
       return;
     }
 
@@ -2594,8 +3747,8 @@ export class NewMindView extends TextFileView {
 
     const canvas = this.canvasEl;
     if (!canvas) return;
-    if (this.selectedRelationshipId) {
-      this.selectedRelationshipId = null;
+    if (this.selectedAux) {
+      this.selectedAux = null;
       this.render();
     }
     if (event.shiftKey) {
@@ -3102,6 +4255,13 @@ export class NewMindView extends TextFileView {
 
   private onDoubleClick(event: MouseEvent): void {
     const target = event.target as Element | null;
+    const auxSelection = this.auxSelectionFromTarget(target);
+    if (auxSelection) {
+      event.preventDefault();
+      this.selectAux(auxSelection);
+      this.openAuxEditor(auxSelection);
+      return;
+    }
     const nodeTarget = target?.closest("[data-node-id]");
     if (!(nodeTarget instanceof Element)) return;
     const id = nodeTarget.getAttribute("data-node-id");
@@ -3245,10 +4405,10 @@ export class NewMindView extends TextFileView {
       return;
     }
 
-    if (event.key === "Escape" && this.selectedRelationshipId !== null) {
+    if (event.key === "Escape" && this.selectedAux !== null) {
       event.preventDefault();
       event.stopPropagation();
-      this.selectedRelationshipId = null;
+      this.selectedAux = null;
       this.render();
       return;
     }
@@ -3312,6 +4472,22 @@ export class NewMindView extends TextFileView {
     // 没被快捷键表认下的组合键原样放行：Obsidian 的全局命令、系统的 Win+… 都还要用。
     if (mod || event.altKey) return;
 
+    if (this.selectedAux) {
+      if (key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.openAuxEditor();
+        return;
+      }
+      if (key === "Delete") {
+        event.preventDefault();
+        event.stopPropagation();
+        this.removeSelectedAux();
+        return;
+      }
+      return;
+    }
+
     switch (key) {
       case "Tab":
         event.preventDefault();
@@ -3326,11 +4502,7 @@ export class NewMindView extends TextFileView {
       case "Delete":
         event.preventDefault();
         event.stopPropagation();
-        if (this.selectedRelationshipId) {
-          const id = this.selectedRelationshipId;
-          this.selectedRelationshipId = null;
-          this.runCommand({ type: "remove-relationship", id });
-        } else if (this.selectedIds.size > 0) this.runCommand({ type: "delete-many", ids: [...this.selectedIds] });
+        if (this.selectedIds.size > 0) this.runCommand({ type: "delete-many", ids: [...this.selectedIds] });
         else this.runCommand({ type: "delete" });
         return;
       case "Backspace":

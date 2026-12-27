@@ -249,9 +249,27 @@ describe("buildScene", () => {
     expect(first.runs?.map((run) => run.text)).toEqual(["第一", "行"]);
 
     const second = scene.texts.find((text) => text.id === "topic:line:1")!;
-    expect(second.runs).toEqual([
-      { text: "第二", bold: false, italic: false, underline: false, strike: false, color: "#FF0000" },
-      { text: "行", bold: false, italic: true, underline: false, strike: false },
+    expect(second.runs).toMatchObject([
+      {
+        text: "第二",
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+        color: "#FF0000",
+        fontSize: 36,
+        fontWeight: 600,
+      },
+      {
+        text: "行",
+        bold: false,
+        italic: true,
+        underline: false,
+        strike: false,
+        color: "#000000",
+        fontSize: 36,
+        fontWeight: 600,
+      },
     ]);
   });
 

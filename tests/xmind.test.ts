@@ -305,7 +305,7 @@ describe("xmind 导入导出", () => {
     expect(result.warnings.join("\n")).toContain("填充不是不透明纯色");
   });
 
-  it("ignores missing or non-string relationship line-colors without dropping the relationship", () => {
+  it("degrades missing or non-string relationship line-colors with grouped warnings without dropping the relationship", () => {
     const relationship = (id: string, lineColor: unknown) => ({
       id,
       end1Id: "a",
@@ -336,7 +336,10 @@ describe("xmind 导入导出", () => {
     ]);
 
     const result = importXMind(bytes);
-    expect(result.warnings).toEqual([]);
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain("导入对象降级｜关系线");
+    expect(result.warnings[0]).toContain("线条颜色不是不透明纯色");
+    expect(result.warnings[0]).toContain("已保留：对象、文字与其他有效样式");
     const sheet = roundTripNewMind(result.document).sheets![0]!;
     expect(sheet.relationships).toEqual([
       { id: "colored", fromId: "a", toId: "b", style: { color: "#3366CC" } },

@@ -144,6 +144,155 @@ export class MarkdownView extends View {
   file: TFile | null = null;
 }
 
+function stubEscapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function stubInline(source: string): string {
+  const htmlTag = /<\/?(?:strong|em|u|s|del|br|span|code)(?:\s[^>]*)?>/gi;
+  const parts: string[] = [];
+  let cursor = 0;
+  const renderText = (text: string): string => {
+    let out = stubEscapeHtml(text);
+    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+    out = out.replace(
+      /!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+      (_match, target: string, alias: string | undefined) =>
+        `<span class="internal-embed" data-src="${target}">${alias ?? target}</span>`,
+    );
+    out = out.replace(
+      /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+      (_match, target: string, alias: string | undefined) =>
+        `<a class="internal-link" data-href="${target}" href="${target}">${alias ?? target}</a>`,
+    );
+    out = out.replace(
+      /\[([^\]]+)\]\(([^)]+)\)/g,
+      '<a class="external-link" href="$2">$1</a>',
+    );
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+    out = out.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+    return out;
+  };
+  let match: RegExpExecArray | null;
+  while ((match = htmlTag.exec(source)) !== null) {
+    parts.push(renderText(source.slice(cursor, match.index)));
+    parts.push(match[0]);
+    cursor = match.index + match[0].length;
+  }
+  parts.push(renderText(source.slice(cursor)));
+  return parts.join("");
+}
+
+function stubMarkdownToHtml(markdown: string): string {
+  const out: string[] = [];
+  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  let inCode = false;
+  let codeLines: string[] = [];
+  let list: "ul" | "ol" | null = null;
+  const closeList = (): void => {
+    if (list) {
+      out.push(`</${list}>`);
+      list = null;
+    }
+  };
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      if (!inCode) {
+        closeList();
+        inCode = true;
+        codeLines = [];
+      } else {
+        inCode = false;
+        out.push(`<pre><code>${stubEscapeHtml(codeLines.join("\n"))}</code></pre>`);
+      }
+      continue;
+    }
+    if (inCode) {
+      codeLines.push(line);
+      continue;
+    }
+    if (line.trim() === "") {
+      closeList();
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      closeList();
+      const level = heading[1]!.length;
+      out.push(`<h${level}>${stubInline(heading[2]!)}</h${level}>`);
+      continue;
+    }
+    const unordered = /^\s*[-*+]\s+(.*)$/.exec(line);
+    if (unordered) {
+      if (list !== "ul") {
+        closeList();
+        out.push("<ul>");
+        list = "ul";
+      }
+      out.push(`<li>${stubInline(unordered[1]!)}</li>`);
+      continue;
+    }
+    const ordered = /^\s*\d+\.\s+(.*)$/.exec(line);
+    if (ordered) {
+      if (list !== "ol") {
+        closeList();
+        out.push("<ol>");
+        list = "ol";
+      }
+      out.push(`<li>${stubInline(ordered[1]!)}</li>`);
+      continue;
+    }
+    const quote = /^>\s?(.*)$/.exec(line);
+    if (quote) {
+      closeList();
+      out.push(`<blockquote>${stubInline(quote[1]!)}</blockquote>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${stubInline(line)}</p>`);
+  }
+  closeList();
+  return out.join("");
+}
+
+/** 备注渲染用最小替身：记录调用并按 Obsidian 的 `markdown-rendered` 结构输出基本 HTML。 */
+export class MarkdownRenderer {
+  static calls: Array<{ markdown: string; el: HTMLElement; sourcePath: string; component: unknown }> = [];
+
+  static reset(): void {
+    MarkdownRenderer.calls = [];
+  }
+
+  static async render(
+    _app: unknown,
+    markdown: string,
+    el: HTMLElement,
+    sourcePath: string,
+    component: unknown,
+  ): Promise<void> {
+    MarkdownRenderer.calls.push({ markdown, el, sourcePath, component });
+    const root = document.createElement("div");
+    root.className = "markdown-rendered";
+    root.setAttribute("data-markdown-source", markdown);
+    root.innerHTML = stubMarkdownToHtml(markdown);
+    el.appendChild(root);
+  }
+
+  static async renderMarkdown(
+    markdown: string,
+    el: HTMLElement,
+    sourcePath: string,
+    component: unknown,
+  ): Promise<void> {
+    return MarkdownRenderer.render(null, markdown, el, sourcePath, component);
+  }
+}
+
 export class Modal {
   app: App;
   containerEl: HTMLElement;
@@ -273,6 +422,14 @@ export function debounce<T extends (...args: any[]) => void>(callback: T): T {
 }
 
 export const Platform = { isMacOS: true, isDesktop: true, isMobile: false };
+
+export class Keymap {
+  static isModEvent(evt?: MouseEvent | KeyboardEvent | null): boolean {
+    if (!evt) return false;
+    if (evt.ctrlKey || evt.metaKey) return true;
+    return "button" in evt && evt.button === 1;
+  }
+}
 
 export class Plugin extends Component {
   app: App;

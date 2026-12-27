@@ -17,6 +17,15 @@ import {
 } from "../model/themes";
 import { activeCompact, activeSheet, activeStructure } from "../model/document";
 import { resolveTopicStyle, type TopicAlign, type TopicShape } from "../model/topic-style";
+import { spansForLine } from "../model/rich-text";
+import {
+  normalizeFontSize,
+  resolveRunStyle,
+  resolveTopicTypography,
+  type ResolvedRunStyle,
+  type ResolvedTopicTypography,
+  type RunBaseStyle,
+} from "../model/typography";
 
 export const FONT_FAMILY = 'system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
 export const CANVAS_COLOR = "#0D0D0D";
@@ -72,12 +81,19 @@ export type LayoutNode = TextStyle & {
   /** 文字对齐的活动区距主题左右缘的间距；椭圆使用内接安全区的边界。 */
   paddingLeft: number;
   paddingRight: number;
+  /** 椭圆拟合时对主题与片段字号的整体缩放；其他形状为 1。 */
+  textScale: number;
   collapsed: boolean;
   hasChildren: boolean;
   hasNote: boolean;
   childIds: string[];
   summaries?: TopicSummary[];
-  callout?: { id: string; text: string };
+  callout?: {
+    id: string;
+    text: string;
+    style?: NewMindNode["style"];
+    spans?: TextSpan[];
+  };
 };
 
 export type LayoutEdge = {
@@ -102,6 +118,8 @@ export type ChartLayout = {
   background: string;
   lineWidth: number;
   bounds: { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
+  /** 与布局测量一致的文字度量器；场景计算高亮底框时复用。 */
+  measureText: MeasureText;
 };
 
 type TopicMetrics = TextStyle & {
@@ -172,17 +190,113 @@ function imageSize(image: TopicImage | undefined): { width: number; height: numb
   };
 }
 
-function measureNode(node: NewMindNode, depth: number, measureText: MeasureText, fontScale = 1) {
+type ResolvedNodeFonts = {
+  metrics: TopicMetrics;
+  typography: ResolvedTopicTypography;
+  lineHeight: number;
+};
+
+/**
+ * 主题级排版：显式覆盖 > 深度默认/全局主题。片段里更大的字号会把行高一起撑开，
+ * 让场景按统一行距排布时不会上下重叠。
+ */
+function resolveNodeFonts(
+  node: NewMindNode,
+  depth: number,
+  fontScale: number,
+  themeFontFamily: string,
+): ResolvedNodeFonts {
   const metrics = metricsFor(depth, fontScale);
+  const typography = resolveTopicTypography(node.style, {
+    fontFamily: themeFontFamily,
+    fontSize: metrics.fontSize,
+    fontWeight: metrics.fontWeight,
+    lineHeight: metrics.lineHeight,
+  });
+  let largest = typography.fontSize;
+  for (const span of node.spans ?? []) {
+    const size = normalizeFontSize(span.fontSize);
+    if (size !== undefined && size > largest) largest = size;
+  }
+  const lineHeight =
+    typography.fontSize > 0 ? typography.lineHeight * (largest / typography.fontSize) : typography.lineHeight;
+  return { metrics, typography, lineHeight };
+}
+
+function runBase(typography: ResolvedTopicTypography, color: string): RunBaseStyle {
+  return {
+    fontFamily: typography.fontFamily,
+    fontSize: typography.fontSize,
+    fontWeight: typography.fontWeight,
+    color,
+  };
+}
+
+type ResolvedTextRun = { text: string; style: ResolvedRunStyle };
+
+/** 一行的实际渲染分段（含首行编号前缀），布局测量与场景必须共用这一份解析规则。 */
+function resolvedLineRuns(
+  node: { text: string; spans?: TextSpan[] | undefined },
+  lineIndex: number,
+  typography: ResolvedTopicTypography,
+  prefix: string | undefined,
+): ResolvedTextRun[] {
+  const base = runBase(typography, "#000000");
+  const runs: ResolvedTextRun[] = spansForLine(node.spans, node.text, lineIndex).map((run) => ({
+    text: run.text,
+    style: resolveRunStyle(run, base),
+  }));
+  if (lineIndex === 0 && prefix) {
+    runs.unshift({
+      text: prefix,
+      style: {
+        fontFamily: base.fontFamily,
+        fontSize: base.fontSize,
+        fontWeight: base.fontWeight,
+        color: base.color,
+      },
+    });
+  }
+  return runs;
+}
+
+function measureRuns(runs: readonly ResolvedTextRun[], measureText: MeasureText, factor = 1): number {
+  let width = 0;
+  for (const run of runs) {
+    if (run.text === "") continue;
+    width += measureText(run.text, {
+      fontFamily: run.style.fontFamily,
+      fontSize: run.style.fontSize * factor,
+      fontWeight: run.style.fontWeight,
+    });
+  }
+  return width;
+}
+
+function measureNode(
+  node: NewMindNode,
+  depth: number,
+  measureText: MeasureText,
+  fontScale = 1,
+  themeFontFamily = FONT_FAMILY,
+  prefix?: string,
+) {
+  const { metrics, typography, lineHeight } = resolveNodeFonts(node, depth, fontScale, themeFontFamily);
   const lines = node.text.split("\n");
-  const textWidth = lines.reduce((width, line) => Math.max(width, measureText(line, metrics)), 0);
+  const textWidth = lines.reduce(
+    (width, _line, index) =>
+      Math.max(width, measureRuns(resolvedLineRuns(node, index, typography, prefix), measureText)),
+    0,
+  );
   const image = imageSize(node.image);
   const extra =
     (image === null ? 0 : image.height + IMAGE_GAP) + (node.equation === undefined ? 0 : EQUATION_HEIGHT);
   return {
     metrics,
+    typography,
+    lineHeight,
     width: Math.max(metrics.minWidth, textWidth + metrics.paddingX * 2, image ? image.width + metrics.paddingX * 2 : 0),
-    height: Math.max(metrics.minHeight, lines.length * metrics.lineHeight + metrics.paddingY * 2) + extra,
+    height: Math.max(metrics.minHeight, lines.length * lineHeight + metrics.paddingY * 2) + extra,
     image,
     extra,
   };
@@ -193,64 +307,79 @@ type FittedText = {
   lineHeight: number;
   paddingLeft: number;
   paddingRight: number;
+  textScale: number;
+};
+
+type FitTopicTextInput = {
+  metrics: TopicMetrics;
+  lines: string[];
+  text: string;
+  spans?: TextSpan[] | undefined;
+  prefix?: string | undefined;
+  width: number;
+  height: number;
+  extra: number;
+  shape: TopicShape;
+  typography: ResolvedTopicTypography;
+  lineHeight: number;
+  borderWidth: number;
+  measureText: MeasureText;
 };
 
 /**
  * 形状切换不改变节点的占用尺寸。椭圆不扩盒，而是在盒内寻找能容纳所有文字行的
  * 最大字号，并返回在这个垂直跨度上仍然位于椭圆内部的对齐边界。
+ * 拟合因子同时作用于主题字号与片段字号，保证场景缩放后与测量一致。
  */
-function fitTopicText(
-  metrics: TopicMetrics,
-  lines: string[],
-  width: number,
-  height: number,
-  extra: number,
-  shape: TopicShape,
-  fontFamily: string,
-  borderWidth: number,
-  measureText: MeasureText,
-): FittedText {
+function fitTopicText(input: FitTopicTextInput): FittedText {
+  const { metrics, lines, width, height, extra, shape, typography, lineHeight, borderWidth, measureText } = input;
   if (shape !== "ellipse") {
     return {
-      fontSize: metrics.fontSize,
-      lineHeight: metrics.lineHeight,
+      fontSize: typography.fontSize,
+      lineHeight,
       paddingLeft: metrics.paddingX,
       paddingRight: metrics.paddingX,
+      textScale: 1,
     };
   }
   const inset = Math.max(borderWidth / 2, 0) + ELLIPSE_TEXT_INSET;
   const rx = width / 2 - inset;
   const ry = height / 2 - inset;
+  const runLines = lines.map((_line, index) =>
+    resolvedLineRuns({ text: input.text, spans: input.spans }, index, typography, input.prefix),
+  );
+  const widestAt = (factor: number): number =>
+    runLines.reduce((widest, runs) => Math.max(widest, measureRuns(runs, measureText, factor)), 0);
   const fitAt = (factor: number): FittedText | null => {
-    const fontSize = metrics.fontSize * factor;
-    const lineHeight = metrics.lineHeight * factor;
+    const fontSize = typography.fontSize * factor;
+    const fittedLineHeight = lineHeight * factor;
     if (rx <= 0 || ry <= 0) return null;
-    const blockHalf = (lines.length * lineHeight) / 2;
+    const blockHalf = (lines.length * fittedLineHeight) / 2;
     const blockCenterOffset = -extra / 2;
     const top = blockCenterOffset - blockHalf;
     const bottom = blockCenterOffset + blockHalf;
     const yExtent = Math.max(Math.abs(top), Math.abs(bottom));
     if (yExtent >= ry) return null;
     const halfWidth = rx * Math.sqrt(1 - (yExtent * yExtent) / (ry * ry));
-    const textStyle = { fontFamily, fontSize, fontWeight: metrics.fontWeight };
-    const widest = lines.reduce((widestLine, line) => Math.max(widestLine, measureText(line, textStyle)), 0);
-    if (widest > halfWidth * 2 + 1e-6) return null;
+    if (widestAt(factor) > halfWidth * 2 + 1e-6) return null;
     return {
       fontSize,
-      lineHeight,
+      lineHeight: fittedLineHeight,
       paddingLeft: width / 2 - halfWidth,
       paddingRight: width / 2 - halfWidth,
+      textScale: factor,
     };
   };
   const full = fitAt(1);
   if (full) return full;
   let low = 0.001;
   let high = 1;
-  let best = fitAt(low) ?? {
-    fontSize: metrics.fontSize * low,
-    lineHeight: metrics.lineHeight * low,
+  let best: FittedText = fitAt(low) ?? {
+    fontSize: typography.fontSize * low,
+    lineHeight: lineHeight * low,
     paddingLeft: width / 2,
     paddingRight: width / 2,
+    textScale: low,
   };
   for (let step = 0; step < 28; step += 1) {
     const mid = (low + high) / 2;
@@ -341,26 +470,35 @@ function buildLayoutNode(
   fontScale: number,
   fontFamily: string,
 ): LayoutNode {
-  const { metrics, width, height, image, extra } = measureNode(node, depth, measureText, fontScale);
+  const { metrics, typography, lineHeight, width, height, image, extra } = measureNode(
+    node,
+    depth,
+    measureText,
+    fontScale,
+    fontFamily,
+    prefix,
+  );
   const paletteEntry = branchIndex === null ? null : palette[branchIndex % palette.length]!;
   const resolved = resolveTopicStyle(node, {
     fill: depth === 0 ? "#FFFFFF" : depth === 1 ? paletteEntry!.branch : paletteEntry!.child,
     textColor: depth === 0 ? "#000000" : depth === 1 ? paletteEntry!.branchText : paletteEntry!.childText,
   });
-  const textLines = node.text
-    .split("\n")
-    .map((line, index) => `${index === 0 ? (prefix ?? "") : ""}${line}`);
-  const fitted = fitTopicText(
+  const lines = node.text.split("\n");
+  const fitted = fitTopicText({
     metrics,
-    textLines,
+    lines,
+    text: node.text,
+    spans: node.spans,
+    prefix,
     width,
     height,
     extra,
-    resolved.shape,
-    fontFamily,
-    resolved.borderWidth,
+    shape: resolved.shape,
+    typography,
+    lineHeight,
+    borderWidth: resolved.borderWidth,
     measureText,
-  );
+  });
   const textAreaHeight = height - extra;
   const equationY = y + textAreaHeight + EQUATION_HEIGHT / 2;
   const imageTop = y + textAreaHeight + (node.equation === undefined ? 0 : EQUATION_HEIGHT) + IMAGE_GAP / 2;
@@ -396,9 +534,9 @@ function buildLayoutNode(
     ...(node.link === undefined ? {} : { link: node.link }),
     hasAttachment: node.attachment !== undefined,
     hasAudio: node.audio !== undefined,
-    fontFamily,
+    fontFamily: typography.fontFamily,
     fontSize: fitted.fontSize,
-    fontWeight: metrics.fontWeight,
+    fontWeight: typography.fontWeight,
     lineHeight: fitted.lineHeight,
     fill: resolved.fill,
     textColor: resolved.textColor,
@@ -409,12 +547,29 @@ function buildLayoutNode(
     borderEnabled: resolved.borderEnabled,
     paddingLeft: fitted.paddingLeft,
     paddingRight: fitted.paddingRight,
+    textScale: fitted.textScale,
     collapsed: node.collapsed === true,
     hasChildren: node.children.length > 0,
     hasNote: node.note !== undefined,
     childIds: (node.collapsed ? [] : node.children).map((child) => child.id),
-    ...(node.summaries === undefined ? {} : { summaries: node.summaries.map((summary) => ({ ...summary })) }),
-    ...(node.callout === undefined ? {} : { callout: { id: node.callout.id, text: node.callout.text } }),
+    ...(node.summaries === undefined
+      ? {}
+      : {
+          summaries: node.summaries.map((summary) => ({
+            ...summary,
+            ...(summary.style ? { style: { ...summary.style } } : {}),
+          })),
+        }),
+    ...(node.callout === undefined
+      ? {}
+      : {
+          callout: {
+            id: node.callout.id,
+            text: node.callout.text,
+            ...(node.callout.style ? { style: { ...node.callout.style } } : {}),
+            ...(node.callout.spans ? { spans: node.callout.spans.map((span) => ({ ...span })) } : {}),
+          },
+        }),
   };
 }
 
@@ -439,7 +594,7 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     top: number,
     prefix?: string,
   ): number => {
-    const { height } = measureNode(node, depth, measureText, fontScale);
+    const { height } = measureNode(node, depth, measureText, fontScale, theme.fontFamily, prefix);
     const visibleChildren = node.collapsed ? [] : node.children;
     const siblingGap = depth === 0 ? rootSiblingGap : otherSiblingGap;
     const childHeights = visibleChildren.map(() => 0);
@@ -448,18 +603,20 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
       Math.max(0, childHeights.length - 1) * siblingGap;
 
     // First pass measures each subtree without committing positions.
-    const measureSubtree = (candidate: NewMindNode, candidateDepth: number): number => {
-      const own = measureNode(candidate, candidateDepth, measureText, fontScale);
+    const measureSubtree = (candidate: NewMindNode, candidateDepth: number, candidatePrefix?: string): number => {
+      const own = measureNode(candidate, candidateDepth, measureText, fontScale, theme.fontFamily, candidatePrefix);
       if (candidate.collapsed || candidate.children.length === 0) return own.height;
       const gap = candidateDepth === 0 ? rootSiblingGap : otherSiblingGap;
-      const descendants = candidate.children.map((child) => measureSubtree(child, candidateDepth + 1));
+      const descendants = candidate.children.map((child, index) =>
+        measureSubtree(child, candidateDepth + 1, numberingLabel(candidate.numbering, index)),
+      );
       return Math.max(
         own.height,
         descendants.reduce((sum, value) => sum + value, 0) + Math.max(0, descendants.length - 1) * gap,
       );
     };
     visibleChildren.forEach((child, index) => {
-      childHeights[index] = measureSubtree(child, depth + 1);
+      childHeights[index] = measureSubtree(child, depth + 1, numberingLabel(node.numbering, index));
     });
 
     const subtreeHeight = Math.max(height, childrenBlockHeight());
@@ -496,17 +653,17 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
 
   const downGap = DOWN_GAP * compactScale;
   const downDims = new Map<NewMindNode, { width: number; height: number }>();
-  const measureDown = (node: NewMindNode, depth: number): { width: number; height: number } => {
+  const measureDown = (node: NewMindNode, depth: number, prefix?: string): { width: number; height: number } => {
     const cached = downDims.get(node);
     if (cached) return cached;
-    const own = measureNode(node, depth, measureText, fontScale);
+    const own = measureNode(node, depth, measureText, fontScale, theme.fontFamily, prefix);
     const children = node.collapsed ? [] : node.children;
     if (children.length === 0) {
       const size = { width: own.width, height: own.height };
       downDims.set(node, size);
       return size;
     }
-    const sizes = children.map((child) => measureDown(child, depth + 1));
+    const sizes = children.map((child, index) => measureDown(child, depth + 1, numberingLabel(node.numbering, index)));
     const rowWidth =
       sizes.reduce((sum, size) => sum + size.width, 0) + Math.max(0, sizes.length - 1) * otherSiblingGap;
     const size = {
@@ -525,15 +682,15 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     top: number,
     prefix?: string,
   ): void => {
-    const own = measureNode(node, depth, measureText, fontScale);
-    const size = measureDown(node, depth);
+    const own = measureNode(node, depth, measureText, fontScale, theme.fontFamily, prefix);
+    const size = measureDown(node, depth, prefix);
     const x = left + (size.width - own.width) / 2;
     nodes.push(
       buildLayoutNode(node, depth, branchIndex, x, top, prefix, measureText, palette, fontScale, theme.fontFamily),
     );
     const children = node.collapsed ? [] : node.children;
     if (children.length === 0) return;
-    const sizes = children.map((child) => measureDown(child, depth + 1));
+    const sizes = children.map((child, index) => measureDown(child, depth + 1, numberingLabel(node.numbering, index)));
     const rowWidth =
       sizes.reduce((sum, entry) => sum + entry.width, 0) + Math.max(0, sizes.length - 1) * otherSiblingGap;
     let childLeft = left + (size.width - rowWidth) / 2;
@@ -689,6 +846,7 @@ export function layoutChart(document: NewMindDocument, measureText: MeasureText)
     siblingGap: { root: rootSiblingGap, other: otherSiblingGap },
     background: theme.background,
     lineWidth: theme.lineWidth,
+    measureText,
     bounds: { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY },
   };
 }

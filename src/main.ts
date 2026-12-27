@@ -257,6 +257,33 @@ export default class NewMindPlugin extends Plugin {
       },
     });
 
+    const styleCommands: Array<{ id: string; name: string; run: (view: NewMindView) => void }> = [
+      { id: "copy-style", name: "复制选中主题的样式", run: (view) => view.copyStyle() },
+      { id: "paste-style", name: "粘贴样式到选中主题", run: (view) => view.pasteStyle() },
+      {
+        id: "update-style-same-level",
+        name: "更新样式到同层主题",
+        run: (view) => view.updateStyle("same-level"),
+      },
+      {
+        id: "update-style-subtree",
+        name: "更新样式到子树主题",
+        run: (view) => view.updateStyle("subtree"),
+      },
+    ];
+    for (const command of styleCommands) {
+      this.addCommand({
+        id: command.id,
+        name: command.name,
+        checkCallback: (checking) => {
+          const view = this.activeChartView();
+          if (!view) return false;
+          if (!checking) command.run(view);
+          return true;
+        },
+      });
+    }
+
     this.addCommand({
       id: "start-pitch",
       name: "开始演示",

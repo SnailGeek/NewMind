@@ -11,6 +11,7 @@ export type TextSpan = {
   highlight?: string;
   fontSize?: number;
   fontFamily?: string;
+  fontWeight?: number | string;
 };
 
 export type TopicStyle = {
@@ -25,18 +26,38 @@ export type TopicStyle = {
   align?: "left" | "center" | "right";
 };
 
-export type LineStyle = {
+export type LinePattern = "solid" | "dashed" | "dotted" | "dash-dot";
+
+export type ObjectTextStyle = {
+  textColor?: string;
+  fontFamily?: string;
+  fontSize?: number;
+  fontWeight?: number | string;
+};
+
+export type LineStyle = ObjectTextStyle & {
   color?: string;
   width?: number;
   dashed?: boolean;
+  linePattern?: LinePattern;
   arrowStart?: boolean;
   arrowEnd?: boolean;
 };
 
-export type BoundaryStyle = {
+export type BoundaryStyle = ObjectTextStyle & {
   color?: string;
   fill?: string;
+  width?: number;
   dashed?: boolean;
+  linePattern?: LinePattern;
+};
+
+export type SummaryStyle = ObjectTextStyle & {
+  color?: string;
+  fill?: string;
+  width?: number;
+  dashed?: boolean;
+  linePattern?: LinePattern;
 };
 
 export type NumberingPattern = "arabic" | "alpha" | "roman" | "none";
@@ -73,6 +94,7 @@ export type TopicSummary = {
   /** 覆盖本主题 children 的闭区间下标。 */
   startIndex: number;
   endIndex: number;
+  style?: SummaryStyle;
 };
 
 export type NewMindNode = {
@@ -260,7 +282,12 @@ export function cloneDocument(document: NewMindDocument): NewMindDocument {
     if (node.numbering !== undefined) clone.numbering = { ...node.numbering };
     if (node.style !== undefined) clone.style = { ...node.style };
     if (node.position !== undefined) clone.position = { ...node.position };
-    if (node.summaries !== undefined) clone.summaries = node.summaries.map((summary) => ({ ...summary }));
+    if (node.summaries !== undefined) {
+      clone.summaries = node.summaries.map((summary) => ({
+        ...summary,
+        ...(summary.style ? { style: { ...summary.style } } : {}),
+      }));
+    }
     if (node.callout !== undefined) clone.callout = cloneNode(node.callout);
     return clone;
   };
@@ -343,7 +370,11 @@ export function cloneSubtreeWithFreshIds(
   if (node.numbering !== undefined) clone.numbering = { ...node.numbering };
   if (node.style !== undefined) clone.style = { ...node.style };
   if (node.summaries !== undefined) {
-    clone.summaries = node.summaries.map((summary) => ({ ...summary, id: nextId() }));
+    clone.summaries = node.summaries.map((summary) => ({
+      ...summary,
+      id: nextId(),
+      ...(summary.style ? { style: { ...summary.style } } : {}),
+    }));
   }
   if (node.callout !== undefined) clone.callout = cloneSubtreeWithFreshIds(node.callout, nextId);
   return clone;
@@ -477,6 +508,7 @@ const SPAN_KEYS = new Set([
   "highlight",
   "fontSize",
   "fontFamily",
+  "fontWeight",
 ]);
 
 function readSpans(value: unknown, path: string, expectedText: string): TextSpan[] {
@@ -507,6 +539,13 @@ function readSpans(value: unknown, path: string, expectedText: string): TextSpan
     if (fontSize !== undefined) span.fontSize = fontSize;
     const fontFamily = readOptionalString(record, "fontFamily", itemPath, "span.fontFamily");
     if (fontFamily !== undefined) span.fontFamily = fontFamily;
+    if ("fontWeight" in record) {
+      const weight = record.fontWeight;
+      if (typeof weight !== "number" && typeof weight !== "string") {
+        throw new NewMindFormatError("span.fontWeight 必须是数字或字符串", "INVALID_SCHEMA", `${itemPath}.fontWeight`);
+      }
+      span.fontWeight = weight;
+    }
     return span;
   }).map((span, index, spans) => {
     if (index === spans.length - 1 && joined !== expectedText) {
@@ -568,9 +607,60 @@ function readTopicStyle(value: unknown, path: string): TopicStyle {
   return style;
 }
 
+const LINE_PATTERNS: ReadonlySet<string> = new Set(["solid", "dashed", "dotted", "dash-dot"]);
+
+function readObjectTextStyle(
+  record: Record<string, unknown>,
+  style: ObjectTextStyle,
+  path: string,
+  label: string,
+): void {
+  const textColor = readOptionalString(record, "textColor", path, `${label}文字颜色`);
+  if (textColor !== undefined) style.textColor = textColor;
+  const fontFamily = readOptionalString(record, "fontFamily", path, `${label}字体`);
+  if (fontFamily !== undefined) style.fontFamily = fontFamily;
+  const fontSize = readPositiveNumber(record, "fontSize", path, `${label}字号`);
+  if (fontSize !== undefined) style.fontSize = fontSize;
+  if ("fontWeight" in record) {
+    const weight = record.fontWeight;
+    if (typeof weight !== "number" && typeof weight !== "string") {
+      throw new NewMindFormatError(`${label}字重必须是数字或字符串`, "INVALID_SCHEMA", `${path}.fontWeight`);
+    }
+    style.fontWeight = weight;
+  }
+}
+
+function readLinePattern(
+  record: Record<string, unknown>,
+  path: string,
+  label: string,
+): LinePattern | undefined {
+  if (!("linePattern" in record)) return undefined;
+  const value = record.linePattern;
+  if (typeof value !== "string" || !LINE_PATTERNS.has(value)) {
+    throw new NewMindFormatError(
+      `${label} linePattern 必须是 solid、dashed、dotted 或 dash-dot`,
+      "INVALID_SCHEMA",
+      `${path}.linePattern`,
+    );
+  }
+  return value as LinePattern;
+}
+
 function readLineStyle(value: unknown, path: string): LineStyle {
   const record = assertRecord(value, path, "关系线样式");
-  const allowed = new Set(["color", "width", "dashed", "arrowStart", "arrowEnd"]);
+  const allowed = new Set([
+    "color",
+    "width",
+    "dashed",
+    "linePattern",
+    "arrowStart",
+    "arrowEnd",
+    "textColor",
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+  ]);
   assertAllowedKeys(record, allowed, path, "关系线样式");
   const style: LineStyle = {};
   const color = readOptionalString(record, "color", path, "关系线颜色");
@@ -579,24 +669,71 @@ function readLineStyle(value: unknown, path: string): LineStyle {
   if (width !== undefined) style.width = width;
   const dashed = readOptionalBoolean(record, "dashed", path, "关系线 dashed");
   if (dashed !== undefined) style.dashed = dashed;
+  const linePattern = readLinePattern(record, path, "关系线");
+  if (linePattern !== undefined) style.linePattern = linePattern;
   const arrowStart = readOptionalBoolean(record, "arrowStart", path, "关系线 arrowStart");
   if (arrowStart !== undefined) style.arrowStart = arrowStart;
   const arrowEnd = readOptionalBoolean(record, "arrowEnd", path, "关系线 arrowEnd");
   if (arrowEnd !== undefined) style.arrowEnd = arrowEnd;
+  readObjectTextStyle(record, style, path, "关系线");
   return style;
 }
 
 function readBoundaryStyle(value: unknown, path: string): BoundaryStyle {
   const record = assertRecord(value, path, "外框样式");
-  const allowed = new Set(["color", "fill", "dashed"]);
+  const allowed = new Set([
+    "color",
+    "fill",
+    "width",
+    "dashed",
+    "linePattern",
+    "textColor",
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+  ]);
   assertAllowedKeys(record, allowed, path, "外框样式");
   const style: BoundaryStyle = {};
   const color = readOptionalString(record, "color", path, "外框颜色");
   if (color !== undefined) style.color = color;
   const fill = readOptionalString(record, "fill", path, "外框填充");
   if (fill !== undefined) style.fill = fill;
+  const width = readPositiveNumber(record, "width", path, "外框宽度");
+  if (width !== undefined) style.width = width;
   const dashed = readOptionalBoolean(record, "dashed", path, "外框 dashed");
   if (dashed !== undefined) style.dashed = dashed;
+  const linePattern = readLinePattern(record, path, "外框");
+  if (linePattern !== undefined) style.linePattern = linePattern;
+  readObjectTextStyle(record, style, path, "外框");
+  return style;
+}
+
+function readSummaryStyle(value: unknown, path: string): SummaryStyle {
+  const record = assertRecord(value, path, "概要样式");
+  const allowed = new Set([
+    "color",
+    "fill",
+    "width",
+    "dashed",
+    "linePattern",
+    "textColor",
+    "fontFamily",
+    "fontSize",
+    "fontWeight",
+  ]);
+  assertAllowedKeys(record, allowed, path, "概要样式");
+  const style: SummaryStyle = {};
+  const color = readOptionalString(record, "color", path, "概要线条颜色");
+  if (color !== undefined) style.color = color;
+  const fill = readOptionalString(record, "fill", path, "概要填充");
+  if (fill !== undefined) style.fill = fill;
+  const width = readPositiveNumber(record, "width", path, "概要宽度");
+  if (width !== undefined) style.width = width;
+  const dashed = readOptionalBoolean(record, "dashed", path, "概要 dashed");
+  if (dashed !== undefined) style.dashed = dashed;
+  const linePattern = readLinePattern(record, path, "概要");
+  if (linePattern !== undefined) style.linePattern = linePattern;
+  readObjectTextStyle(record, style, path, "概要");
   return style;
 }
 
@@ -661,7 +798,7 @@ function readPosition(value: unknown, path: string): TopicPosition {
 
 function readSummary(candidate: unknown, path: string, ids: Set<string>, childCount: number): TopicSummary {
   const record = assertRecord(candidate, path, "概要");
-  assertAllowedKeys(record, new Set(["id", "text", "startIndex", "endIndex"]), path, "概要");
+  assertAllowedKeys(record, new Set(["id", "text", "startIndex", "endIndex", "style"]), path, "概要");
   const id = readString(record, "id", path, "概要 ID");
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
     throw new NewMindFormatError("概要 ID 缺失或格式非法", "INVALID_SCHEMA", `${path}.id`);
@@ -684,7 +821,12 @@ function readSummary(candidate: unknown, path: string, ids: Set<string>, childCo
   if (startIndex < 0 || endIndex < startIndex || endIndex >= childCount) {
     throw new NewMindFormatError("概要范围超出子主题下标", "INVALID_SCHEMA", path);
   }
-  return { id, text, startIndex, endIndex };
+  const summary: TopicSummary = { id, text, startIndex, endIndex };
+  if ("style" in record) {
+    const style = readSummaryStyle(record.style, `${path}.style`);
+    if (Object.keys(style).length > 0) summary.style = style;
+  }
+  return summary;
 }
 
 const NODE_KEYS = new Set([
@@ -791,7 +933,7 @@ function readNode(candidate: unknown, path: string, context: NodeContext): NewMi
   if (equation !== undefined) node.equation = equation;
 
   const todo = readOptionalBoolean(record, "todo", path, "节点 todo");
-  if (todo === true) node.todo = true;
+  if (todo !== undefined) node.todo = todo;
   if ("numbering" in record) node.numbering = readNumbering(record.numbering, `${path}.numbering`);
 
   if ("style" in record) {

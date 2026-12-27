@@ -1,7 +1,7 @@
 import type { TextSpan } from "./document";
 
 export type RichTextMark = {
-  [K in "bold" | "italic" | "underline" | "strike" | "color" | "highlight" | "fontSize" | "fontFamily"]?:
+  [K in "bold" | "italic" | "underline" | "strike" | "color" | "highlight" | "fontSize" | "fontFamily" | "fontWeight"]?:
     | TextSpan[K]
     | undefined;
 };
@@ -17,6 +17,7 @@ const MARK_KEYS: (keyof RichTextMark)[] = [
   "highlight",
   "fontSize",
   "fontFamily",
+  "fontWeight",
 ];
 
 function styleOf(span: TextSpan): RichTextMark {
@@ -163,8 +164,10 @@ export type SpanRun = {
   underline: boolean;
   strike: boolean;
   color?: string;
+  highlight?: string;
   fontSize?: number;
   fontFamily?: string;
+  fontWeight?: number | string;
 };
 
 /** 取某一行的富文本分段；没有 spans 时返回单个默认分段。 */
@@ -197,8 +200,10 @@ export function spansForLine(
       underline: span.underline === true,
       strike: span.strike === true,
       ...(span.color === undefined ? {} : { color: span.color }),
+      ...(span.highlight === undefined ? {} : { highlight: span.highlight }),
       ...(span.fontSize === undefined ? {} : { fontSize: span.fontSize }),
       ...(span.fontFamily === undefined ? {} : { fontFamily: span.fontFamily }),
+      ...(span.fontWeight === undefined ? {} : { fontWeight: span.fontWeight }),
     });
   }
   return runs.length > 0 ? runs : [{ text: line, bold: false, italic: false, underline: false, strike: false }];

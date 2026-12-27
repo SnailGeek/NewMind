@@ -647,10 +647,12 @@ describe("XMind 显式样式导入导出", () => {
       { onWarnings: (list) => (warnings = list) },
     );
     const content = contentOf(bytes);
-    expect(content[0].rootTopic.style).toEqual({ properties: { "svg:fill": "#00FF00" } });
+    expect(content[0].rootTopic.style).toEqual({
+      properties: { "svg:fill": "#00FF00", "fo:font-size": "13.5pt", "fo:font-weight": "700" },
+    });
     expect(warnings.join("\n")).toContain("「保留颜色」");
     expect(warnings.join("\n")).toContain("未写入 .xmind");
-    expect(warnings.join("\n")).toContain("字体、字号、字重");
+    expect(warnings.join("\n")).not.toContain("字体、字号或字重");
     expect(warnings.join("\n")).toContain("1–12");
   });
 
@@ -712,7 +714,7 @@ describe("XMind 显式样式导入导出", () => {
     });
     const degraded = document.root.children[1]!;
     // 边框宽度仍是独立有效字段；带渐变的填充、边框颜色和半透明文字色被忽略。
-    expect(degraded.style).toEqual({ borderWidth: 3 });
+    expect(degraded.style).toEqual({ borderWidth: 3, fontFamily: "Arial" });
     const text = result.warnings.join("\n");
     expect(text).toContain("主题样式降级");
     expect(text).toContain("「渐变主题」");
@@ -720,14 +722,14 @@ describe("XMind 显式样式导入导出", () => {
     expect(text).toContain("文字颜色不是不透明纯色");
     expect(text).toContain("边框含渐变效果");
     expect(text).toContain("暂不支持的形状");
-    expect(text).toContain("字体、字号、字重");
+    expect(text).not.toContain("字体、字号或字重格式不受支持");
     expect(text).toContain("线型等其他显式样式");
 
     // 再次导出只写保留下来的显式字段，不能再把未知值当默认主题样式写出去。
     const exported = await exportXMind(document);
     const content = contentOf(exported);
     expect(content[0].rootTopic.children.attached[1].style).toEqual({
-      properties: { "border-line-width": "3pt" },
+      properties: { "border-line-width": "3pt", "fo:font-family": "Arial" },
     });
   });
 

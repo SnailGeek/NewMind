@@ -311,6 +311,27 @@ describe("ChartStore", () => {
     expect(unchanged.changed).toBe(false);
   });
 
+  it("moves topics down within the same parent using pre-removal slot indexes", () => {
+    const root = createNode("中心", "root");
+    root.children.push(createNode("A", "a"), createNode("B", "b"), createNode("C", "c"));
+    const store = new ChartStore({ version: 2, root });
+    // 下移一位：B 放到 C 后面。
+    store.execute({ type: "move-node", id: "b", parentId: "root", index: 3 });
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["a", "c", "b"]);
+    // 直接移动到同父末尾：A 放到最后（原 index = 3）。
+    store.execute({ type: "move-node", id: "a", parentId: "root", index: 3 });
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["c", "b", "a"]);
+    // 上移：B 放到最前面（index = 0）。
+    store.execute({ type: "move-node", id: "b", parentId: "root", index: 0 });
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["b", "c", "a"]);
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["c", "b", "a"]);
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["a", "c", "b"]);
+    expect(store.undo()).toBe(true);
+    expect(store.getState().document.root.children.map((node) => node.id)).toEqual(["a", "b", "c"]);
+  });
+
   it("moves a group of topics as one undoable step and keeps their order", () => {
     const store = new ChartStore(fixture(), idSequence());
     const result = store.execute({
@@ -407,6 +428,49 @@ describe("ChartStore", () => {
     expect(store.getState().document.root.children[0]!.note).toBe("新备注");
     expect(store.undo()).toBe(true);
     expect(store.getState().document.root.children[0]!.note).toBe("旧备注");
+  });
+
+  it("respects case, whole-word, scope and ids when replacing", () => {
+    const root = createNode("中心", "root");
+    const first = createNode("Alpha alpha", "first");
+    first.note = "alpha 备注";
+    first.spans = [{ text: "Alpha alpha", bold: true }];
+    const second = createNode("alphabet alpha", "second");
+    second.note = "ALPHA";
+    root.children.push(first, second);
+    const store = new ChartStore({ version: 2, root }, idSequence());
+
+    const result = store.execute({
+      type: "replace-text",
+      query: "alpha",
+      replacement: "X",
+      caseSensitive: true,
+      wholeWord: true,
+      scope: "topic",
+      ids: ["second"],
+    });
+    expect(result.changed).toBe(true);
+    expect(store.getState().document.root.children[0]!.text).toBe("Alpha alpha");
+    expect(store.getState().document.root.children[1]!.text).toBe("alphabet X");
+    expect(store.getState().document.root.children[1]!.note).toBe("ALPHA");
+
+    store.execute({
+      type: "replace-text",
+      query: "alpha",
+      replacement: "Y",
+      scope: "note",
+      ids: ["first"],
+    });
+    expect(store.getState().document.root.children[0]!.note).toBe("Y 备注");
+    expect(store.getState().document.root.children[0]!.text).toBe("Alpha alpha");
+    expect(store.getState().document.root.children[1]!.note).toBe("ALPHA");
+
+    // 不传可选参数时保持旧语义：区分大小写、全图、主题+备注。
+    store.execute({ type: "replace-text", query: "alpha", replacement: "Z" });
+    expect(store.getState().document.root.children[0]!.text).toBe("Alpha Z");
+    expect(store.getState().document.root.children[0]!.spans).toBeUndefined();
+    expect(store.getState().document.root.children[1]!.text).toBe("Zbet X");
+    expect(store.getState().document.root.children[1]!.note).toBe("ALPHA");
   });
 
   it("adds, switches, renames and removes sheets while keeping root mirrored", () => {

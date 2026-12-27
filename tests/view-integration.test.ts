@@ -9,10 +9,10 @@ import { strToU8 } from "fflate";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NewMindView } from "../src/view/newmind-view";
 import { parseNewMindMarkdown, serializeNewMindMarkdown } from "../src/model/file-format";
-import { createNode, type TopicStyle } from "../src/model/document";
+import { createNode, type NewMindNode, type TopicStyle } from "../src/model/document";
 import { exportXMind, importXMind } from "../src/model/xmind";
 import { BRANCH_PALETTE, type ChartLayout } from "../src/layout/layout-chart";
-import { TFile, Notice } from "./support/obsidian-stub";
+import { TFile, Notice, MarkdownRenderer } from "./support/obsidian-stub";
 import { xmindArchive } from "./support/xmind-fixtures";
 import type { PlatformId } from "../src/view/keymap";
 import type { WorkspaceLeaf } from "obsidian";
@@ -28,6 +28,7 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
   const xmindFiles = new Map<string, Uint8Array>();
   const binaryWrites = new Map<string, Uint8Array>();
   const opened: string[] = [];
+  const openedLinks: Array<{ href: string; sourcePath: string; newLeaf: boolean }> = [];
   const binaries = new Map<string, Uint8Array>();
   const writes: string[] = [];
   const notices: string[] = [];
@@ -99,6 +100,9 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
       },
       setViewState: async () => {},
     }),
+    openLinkText: async (href: string, sourcePath: string, newLeaf = false) => {
+      openedLinks.push({ href, sourcePath, newLeaf });
+    },
   };
   const app = {
     vault,
@@ -120,6 +124,7 @@ function createHarness(diskText = EXAMPLE, platform?: PlatformId) {
     xmindFiles,
     binaryWrites,
     opened,
+    openedLinks,
     binaries,
     writes,
     notices,
@@ -1652,16 +1657,29 @@ describe("NewMindView 在 Windows / Linux 上的快捷键", () => {
     const filter = bar.querySelector('input[type="checkbox"]') as HTMLInputElement;
     filter.checked = true;
     filter.dispatchEvent(new Event("change", { bubbles: true }));
-    const faded = Array.from(win.view.containerEl.querySelectorAll(".newmind-node")).some(
-      (node) => node.getAttribute("opacity") === "0.16",
-    );
-    expect(faded).toBe(true);
+    expect(nodes(win.view)).toHaveLength(1);
+    expect(
+      Array.from(win.view.containerEl.querySelectorAll(".newmind-node")).some(
+        (node) => node.getAttribute("opacity") === "0.16",
+      ),
+    ).toBe(false);
+    const banner = win.view.containerEl.querySelector(".newmind-filter-banner") as HTMLElement;
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain("仅显示 1 / 9 个主题");
 
     const replace = bar.querySelectorAll('input[type="text"]')[0] as HTMLInputElement;
     replace.value = "核心";
     const button = Array.from(bar.querySelectorAll("button")).find((entry) => entry.textContent === "替换全部")!;
     button.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     expect(documentOf(win.view).root.text).toBe("核心");
+    // 替换后查询不再命中：自动退出隔离、回到全图，但仍可从“显示全部”一键清空条件。
+    expect(nodes(win.view)).toHaveLength(9);
+    expect(banner.textContent).toContain("没有匹配的主题");
+    Array.from(banner.querySelectorAll("button")).find((entry) => entry.textContent === "显示全部")!.click();
+    expect(find.value).toBe("");
+    expect(filter.checked).toBe(false);
+    expect(banner.hidden).toBe(true);
+    expect(nodes(win.view)).toHaveLength(9);
   });
 
   it("Ctrl+Enter 插入父主题", () => {
@@ -1733,6 +1751,135 @@ describe("NewMindView 备注", () => {
     buttons.find((button) => button.textContent === "保存备注")!.click();
     await harness.view.save();
     expect(harness.files.get("逻辑图.md")).toContain("备注内容");
+  });
+
+  const flushNotes = async (): Promise<void> => {
+    // 备注预览有 150ms 输入防抖；等定时器与渲染微任务都跑完。
+    await new Promise((resolve) => window.setTimeout(resolve, 260));
+  };
+
+  const lastRender = () => MarkdownRenderer.calls[MarkdownRenderer.calls.length - 1];
+
+  const saveNoteFromModal = async (markdown: string): Promise<void> => {
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    harness.view.openNote();
+    const modal = document.querySelector(".newmind-note-modal")!;
+    const textarea = modal.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = markdown;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    Array.from(modal.querySelectorAll("button")).find((button) => button.textContent === "保存备注")!.click();
+    await harness.view.save();
+  };
+
+  it("备注弹窗用 Obsidian 渲染器实时预览 Markdown，保存后保留原文", async () => {
+    MarkdownRenderer.reset();
+    const markdown =
+      "## 标题\n\n- 甲\n- 乙\n\n**粗体** *斜体* `code`\n\n[[目标笔记]] 与 ![[嵌入笔记]]";
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    harness.view.openNote();
+    const modal = document.querySelector(".newmind-note-modal")!;
+    const textarea = modal.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = markdown;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushNotes();
+
+    expect(lastRender()?.markdown).toBe(markdown);
+    expect(lastRender()?.sourcePath).toBe("逻辑图.md");
+    const preview = modal.querySelector(".newmind-note-preview")!;
+    expect(preview.querySelector("h2")?.textContent).toBe("标题");
+    expect(Array.from(preview.querySelectorAll("li")).map((item) => item.textContent)).toEqual(["甲", "乙"]);
+    expect(preview.querySelector("strong")?.textContent).toBe("粗体");
+    expect(preview.querySelector("em")?.textContent).toBe("斜体");
+    expect(preview.querySelector("code")?.textContent).toBe("code");
+    expect(preview.querySelector("a.internal-link")?.getAttribute("data-href")).toBe("目标笔记");
+    expect(preview.querySelector(".internal-embed")?.getAttribute("data-src")).toBe("嵌入笔记");
+
+    const previewLink = preview.querySelector("a.internal-link")!;
+    previewLink.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.openedLinks).toEqual([{ href: "目标笔记", sourcePath: "逻辑图.md", newLeaf: false }]);
+    expect(document.querySelector(".newmind-note-modal")).not.toBeNull();
+
+    Array.from(modal.querySelectorAll("button")).find((button) => button.textContent === "保存备注")!.click();
+    await harness.view.save();
+    expect(documentOf(harness.view).root.children[0]!.note).toBe(markdown);
+    expect(harness.files.get("逻辑图.md")).toContain("嵌入笔记");
+  });
+
+  it("备注总览渲染 Markdown 预览：点标题跳回主题，点双链交给 Obsidian 打开", async () => {
+    MarkdownRenderer.reset();
+    await saveNoteFromModal("**加粗预览**\n\n[[目标笔记|别名]]");
+    harness.view.runCommand({ type: "select", id: "root" });
+    harness.view.openNotesOverview();
+    await flushNotes();
+
+    const overview = document.querySelector(".newmind-notes-overview")!;
+    expect(overview).not.toBeNull();
+    const row = overview.querySelector(".newmind-notes-row")!;
+    expect(row.getAttribute("data-note-topic-id")).toBe("topic-1");
+    expect(row.querySelector("strong")?.textContent).toBe("加粗预览");
+    expect(lastRender()?.sourcePath).toBe("逻辑图.md");
+
+    const link = row.querySelector("a.internal-link")!;
+    expect(link.getAttribute("data-href")).toBe("目标笔记");
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(harness.openedLinks).toEqual([{ href: "目标笔记", sourcePath: "逻辑图.md", newLeaf: false }]);
+    link.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, ctrlKey: true }));
+    expect(harness.openedLinks[1]).toEqual({ href: "目标笔记", sourcePath: "逻辑图.md", newLeaf: true });
+    expect(document.querySelector(".newmind-notes-overview")).not.toBeNull();
+    expect((harness.view as unknown as { store: { getState(): { selectedId: string } } }).store.getState().selectedId).toBe("root");
+
+    row.querySelector("button.newmind-notes-title")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(document.querySelector(".newmind-notes-overview")).toBeNull();
+    expect((harness.view as unknown as { store: { getState(): { selectedId: string } } }).store.getState().selectedId).toBe("topic-1");
+  });
+
+  it("旧的 noteSpans 备注在弹窗里以行内 Markdown 显示，保存后折叠为 Markdown 源", async () => {
+    const doc = documentOf(harness.view);
+    const target = doc.root.children[0]!;
+    target.note = "普通加粗";
+    target.noteSpans = [{ text: "普通" }, { text: "加粗", bold: true, color: "#FF0000" }];
+    harness.view.setViewData(serializeNewMindMarkdown(doc), true);
+
+    harness.view.runCommand({ type: "select", id: target.id });
+    harness.view.openNote();
+    const modal = document.querySelector(".newmind-note-modal")!;
+    const textarea = modal.querySelector("textarea") as HTMLTextAreaElement;
+    expect(textarea.value).toBe('普通<span style="color:#FF0000"><strong>加粗</strong></span>');
+    await flushNotes();
+    expect(modal.querySelector(".newmind-note-preview strong")?.textContent).toBe("加粗");
+
+    Array.from(modal.querySelectorAll("button")).find((button) => button.textContent === "保存备注")!.click();
+    await harness.view.save();
+    const saved = documentOf(harness.view).root.children[0]!;
+    expect(saved.note).toBe('普通<span style="color:#FF0000"><strong>加粗</strong></span>');
+    expect(saved.noteSpans).toBeUndefined();
+  });
+
+  it("备注实时预览防抖取最新输入，每次渲染更换 Component，取消后不再渲染", async () => {
+    MarkdownRenderer.reset();
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    harness.view.openNote();
+    const modal = document.querySelector(".newmind-note-modal")!;
+    const textarea = modal.querySelector("textarea") as HTMLTextAreaElement;
+    textarea.value = "第一次";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.value = "第二次";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushNotes();
+    expect(MarkdownRenderer.calls.map((call) => call.markdown)).toEqual(["第二次"]);
+    const firstComponent = MarkdownRenderer.calls[0]!.component;
+
+    textarea.value = "第三次";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushNotes();
+    expect(MarkdownRenderer.calls.map((call) => call.markdown)).toEqual(["第二次", "第三次"]);
+    expect(MarkdownRenderer.calls[1]!.component).not.toBe(firstComponent);
+
+    Array.from(modal.querySelectorAll("button")).find((button) => button.textContent === "取消")!.click();
+    textarea.value = "取消后的输入";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushNotes();
+    expect(MarkdownRenderer.calls).toHaveLength(2);
   });
 
   it("多 Sheet：新建后出现 Tab，切换活动画布，保存为 sheets 数组", async () => {
@@ -1846,7 +1993,7 @@ describe("NewMindView 主题样式检查器", () => {
     expect(styleOf()).toEqual(beforeClear);
   });
 
-  it("多选时隐藏并禁用样式区，输入控件不会触发画布快捷键", () => {
+  it("多选时启用样式区并批量修改：一次动作一步撤销，不波及未选主题", () => {
     const view = harness.view as unknown as {
       viewport: { x: number; y: number; scale: number };
       render: () => void;
@@ -1870,12 +2017,72 @@ describe("NewMindView 主题样式检查器", () => {
       Object.defineProperty(event, "pointerId", { value: 1 });
       element.dispatchEvent(event);
     };
+    const stylesOf = (ids: string[]) => {
+      const byId = new Map<string, TopicStyle | undefined>();
+      const visit = (node: NewMindNode): void => {
+        byId.set(node.id, node.style);
+        node.children.forEach(visit);
+      };
+      visit(documentOf(harness.view).root);
+      return ids.map((id) => byId.get(id));
+    };
     selectWithShift("topic-3");
     selectWithShift("topic-4");
-    expect(section().hidden).toBe(true);
-    expect(control<HTMLInputElement>('[data-style-field="fill"]').disabled).toBe(true);
-    expect(control<HTMLButtonElement>('[data-style-shape="ellipse"]').disabled).toBe(true);
-    expect(control<HTMLButtonElement>('[data-style-clear]').disabled).toBe(true);
+    expect(section().hidden).toBe(false);
+    expect(section().dataset.selection).toBe("multiple");
+    expect(control<HTMLElement>("[data-style-selection-hint]").hidden).toBe(false);
+    expect(control<HTMLElement>("[data-style-selection-hint]").textContent).toContain("2 个主题");
+    expect(control<HTMLInputElement>('[data-style-field="fill"]').disabled).toBe(false);
+    expect(control<HTMLButtonElement>('[data-style-shape="ellipse"]').disabled).toBe(false);
+    expect(control<HTMLButtonElement>("[data-style-action='copy']").disabled).toBe(false);
+    // 多选状态默认值不同：状态提示为混合，量化为几项已覆盖。
+    expect(control<HTMLElement>('[data-style-state="fill"]').textContent).toBe("默认");
+
+    control<HTMLButtonElement>('[data-style-shape="ellipse"]').click();
+    change('[data-style-field="fill"]', "#12ab34");
+    change('[data-style-field="fontSize"]', "20");
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([
+      { fill: "#12AB34", shape: "ellipse", fontSize: 20 },
+      { fill: "#12AB34", shape: "ellipse", fontSize: 20 },
+    ]);
+    // 未选中的主题不受影响。
+    expect(stylesOf(["topic-1", "topic-2", "topic-3-1"])).toEqual([undefined, undefined, undefined]);
+    expect(control<HTMLElement>('[data-style-state="fill"]').textContent).toBe("已覆盖 · #12AB34");
+    expect(control<HTMLElement>('[data-style-state="fontSize"]').textContent).toBe("已覆盖 · 20");
+    expect(control<HTMLElement>("[data-style-selection-hint]").textContent).toContain("2 个主题");
+
+    // 单项恢复同样批量生效，一步撤销恢复两个主题的字号。
+    control<HTMLButtonElement>('[data-style-reset="fontSize"]').click();
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([
+      { fill: "#12AB34", shape: "ellipse" },
+      { fill: "#12AB34", shape: "ellipse" },
+    ]);
+    press(window, { key: "z", ctrlKey: true });
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([
+      { fill: "#12AB34", shape: "ellipse", fontSize: 20 },
+      { fill: "#12AB34", shape: "ellipse", fontSize: 20 },
+    ]);
+
+    // 一次撤销只回退最近一次批量动作（字号），两个主题一起回退。
+    press(window, { key: "z", ctrlKey: true });
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([
+      { fill: "#12AB34", shape: "ellipse" },
+      { fill: "#12AB34", shape: "ellipse" },
+    ]);
+    press(window, { key: "z", ctrlKey: true });
+    press(window, { key: "z", ctrlKey: true });
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([undefined, undefined]);
+
+    // 整份清除也批量生效，一次撤销全部恢复。
+    control<HTMLButtonElement>('[data-style-shape="rect"]').click();
+    change('[data-style-field="fill"]', "#445566");
+    control<HTMLButtonElement>("[data-style-clear]").click();
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([undefined, undefined]);
+    press(window, { key: "z", ctrlKey: true });
+    expect(stylesOf(["topic-3", "topic-4"])).toEqual([
+      { fill: "#445566", shape: "rect" },
+      { fill: "#445566", shape: "rect" },
+    ]);
 
     const key = new KeyboardEvent("keydown", {
       key: "Enter",
@@ -1890,6 +2097,345 @@ describe("NewMindView 主题样式检查器", () => {
       "topic-3",
       "topic-4",
     ]);
+  });
+
+  it("快速样式把外观预设应用到单主选或全部选中主题，保留排版覆盖且一步撤销", () => {
+    const view = harness.view as unknown as {
+      viewport: { x: number; y: number; scale: number };
+      render: () => void;
+      layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
+    };
+    const selectWithShift = (id: string): void => {
+      view.viewport = { x: 0, y: 0, scale: 1 };
+      view.render();
+      const node = view.layout.nodeById.get(id)!;
+      const element = nodes(harness.view).find((entry) => entry.getAttribute("data-node-id") === id)!;
+      const event = new MouseEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        clientX: node.centerX,
+        clientY: node.centerY,
+        shiftKey: true,
+      });
+      Object.defineProperty(event, "pointerId", { value: 1 });
+      element.dispatchEvent(event);
+    };
+    const styleById = (id: string): TopicStyle | undefined => {
+      const find = (node: NewMindNode): TopicStyle | undefined => {
+        if (node.id === id) return node.style;
+        for (const child of node.children) {
+          const found = find(child);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      };
+      return find(documentOf(harness.view).root);
+    };
+    const ocean = {
+      fill: "#1E3A8A",
+      textColor: "#FFFFFF",
+      borderColor: "#60A5FA",
+      borderWidth: 2,
+      shape: "rounded",
+    };
+    const amber = {
+      fill: "#FEF3C7",
+      textColor: "#92400E",
+      borderColor: "#F59E0B",
+      borderWidth: 2,
+      shape: "rect",
+    };
+    const mint = {
+      fill: "#D1FAE5",
+      textColor: "#065F46",
+      borderColor: "#10B981",
+      borderWidth: 2,
+      shape: "rounded",
+    };
+
+    // 中心主题默认选中：快速样式写入显式外观，不改主题设置。
+    control<HTMLButtonElement>('[data-quick-style="ocean"]').click();
+    expect(styleById("root")).toEqual(ocean);
+
+    // 单选分支主题：已有字体覆盖在快速样式后保留。
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    const family = control<HTMLSelectElement>('[data-style-field="fontFamily"]');
+    family.value = "serif";
+    family.dispatchEvent(new Event("change", { bubbles: true }));
+    control<HTMLButtonElement>('[data-quick-style="amber"]').click();
+    expect(styleById("topic-1")).toEqual({ ...amber, fontFamily: "serif" });
+    expect(styleById("topic-1-1")).toBeUndefined();
+    expect(styleById("root")).toEqual(ocean);
+
+    // 多选：两个主题都写入预设；混合状态提示为 1/2 已覆盖。
+    selectWithShift("topic-1");
+    selectWithShift("topic-2");
+    expect(section().dataset.selection).toBe("multiple");
+    expect(control<HTMLElement>('[data-style-state="fill"]').textContent).toBe("混合（1/2 已覆盖）");
+    expect(control<HTMLSelectElement>('[data-style-field="fontFamily"]').value).toBe("__mixed__");
+    control<HTMLButtonElement>('[data-quick-style="mint"]').click();
+    expect(styleById("topic-1")).toEqual({ ...mint, fontFamily: "serif" });
+    expect(styleById("topic-2")).toEqual(mint);
+    expect(styleById("topic-3")).toBeUndefined();
+    expect(control<HTMLElement>('[data-style-state="shape"]').textContent).toBe("已覆盖 · 圆角矩形");
+
+    // 一步撤销同时回退两个主题的快速样式。
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleById("topic-1")).toEqual({ ...amber, fontFamily: "serif" });
+    expect(styleById("topic-2")).toBeUndefined();
+  });
+
+  it("复制/粘贴样式：显式快照独立粘贴到多选，来源为默认外观时清除目标覆盖", () => {
+    // 初始剪贴板为空：粘贴按钮禁用。
+    expect(control<HTMLButtonElement>('[data-style-action="paste"]').disabled).toBe(true);
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    control<HTMLButtonElement>('[data-style-shape="ellipse"]').click();
+    change('[data-style-field="fill"]', "#112233");
+    change('[data-style-field="fontSize"]', "20");
+    const copied = { fill: "#112233", shape: "ellipse", fontSize: 20 };
+    expect(styleOfNode("topic-1")).toEqual(copied);
+
+    Notice.messages.length = 0;
+    control<HTMLButtonElement>('[data-style-action="copy"]').click();
+    expect(Notice.messages.some((message) => message.includes("已复制"))).toBe(true);
+    expect(control<HTMLButtonElement>('[data-style-action="paste"]').disabled).toBe(false);
+
+    // 多选粘贴：两个目标都拿到独立副本，未选中的兄弟不受影响。
+    selectTopicsWithShift(["topic-3", "topic-4"]);
+    control<HTMLButtonElement>('[data-style-action="paste"]').click();
+    expect(styleOfNode("topic-3")).toEqual(copied);
+    expect(styleOfNode("topic-4")).toEqual(copied);
+    expect(styleOfNode("topic-2")).toBeUndefined();
+    expect(styleOfNode("topic-3-1")).toBeUndefined();
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOfNode("topic-3")).toBeUndefined();
+    expect(styleOfNode("topic-4")).toBeUndefined();
+
+    // 先给两个目标加上另一套显式样式，稍后验证默认外观粘贴会清除覆盖。
+    const amber = {
+      fill: "#FEF3C7",
+      textColor: "#92400E",
+      borderColor: "#F59E0B",
+      borderWidth: 2,
+      shape: "rect",
+    };
+    control<HTMLButtonElement>('[data-quick-style="amber"]').click();
+    expect(styleOfNode("topic-3")).toEqual(amber);
+    expect(styleOfNode("topic-4")).toEqual(amber);
+
+    // 来源没有显式样式（默认外观）：复制空快照后粘贴，清除目标覆盖。
+    (harness.view as unknown as { selectedIds: Set<string> }).selectedIds.clear();
+    harness.view.runCommand({ type: "select", id: "topic-2" });
+    control<HTMLButtonElement>('[data-style-action="copy"]').click();
+    selectTopicsWithShift(["topic-3", "topic-4"]);
+    control<HTMLButtonElement>('[data-style-action="paste"]').click();
+    expect(styleOfNode("topic-3")).toBeUndefined();
+    expect(styleOfNode("topic-4")).toBeUndefined();
+    expect(styleOfNode("topic-1")).toEqual(copied);
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOfNode("topic-3")).toEqual(amber);
+    expect(styleOfNode("topic-4")).toEqual(amber);
+
+    function styleOfNode(id: string): TopicStyle | undefined {
+      const find = (node: NewMindNode): TopicStyle | undefined => {
+        if (node.id === id) return node.style;
+        for (const child of node.children) {
+          const found = find(child);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      };
+      return find(documentOf(harness.view).root);
+    }
+    function selectTopicsWithShift(ids: string[]): void {
+      const view = harness.view as unknown as {
+        viewport: { x: number; y: number; scale: number };
+        render: () => void;
+        layout: { nodeById: Map<string, { centerX: number; centerY: number }> };
+      };
+      for (const id of ids) {
+        view.viewport = { x: 0, y: 0, scale: 1 };
+        view.render();
+        const node = view.layout.nodeById.get(id)!;
+        const element = nodes(harness.view).find((entry) => entry.getAttribute("data-node-id") === id)!;
+        const event = new MouseEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          clientX: node.centerX,
+          clientY: node.centerY,
+          shiftKey: true,
+        });
+        Object.defineProperty(event, "pointerId", { value: 1 });
+        element.dispatchEvent(event);
+      }
+    }
+  });
+
+  it("更新样式到同层与子树：同层只覆盖兄弟、子树覆盖后代，各一步撤销", () => {
+    const styleOfNode = (id: string): TopicStyle | undefined => {
+      const find = (node: NewMindNode): TopicStyle | undefined => {
+        if (node.id === id) return node.style;
+        for (const child of node.children) {
+          const found = find(child);
+          if (found !== undefined) return found;
+        }
+        return undefined;
+      };
+      return find(documentOf(harness.view).root);
+    };
+    // 根主题没有同层兄弟，更新到同层按钮禁用。
+    expect(control<HTMLButtonElement>('[data-style-action="update-same-level"]').disabled).toBe(true);
+
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    control<HTMLButtonElement>('[data-style-shape="ellipse"]').click();
+    change('[data-style-field="fill"]', "#112233");
+    change('[data-style-field="fontSize"]', "20");
+    const source = { fill: "#112233", shape: "ellipse", fontSize: 20 };
+
+    // 子主题先有自己的样式，验证同层更新不会级联。
+    harness.view.runCommand({ type: "select", id: "topic-1-1" });
+    change('[data-style-field="fill"]', "#AAAAAA");
+    control<HTMLButtonElement>('[data-style-shape="rect"]').click();
+    expect(styleOfNode("topic-1-1")).toEqual({ fill: "#AAAAAA", shape: "rect" });
+
+    harness.view.runCommand({ type: "select", id: "topic-1" });
+    expect(control<HTMLButtonElement>('[data-style-action="update-same-level"]').disabled).toBe(false);
+    control<HTMLButtonElement>('[data-style-action="update-same-level"]').click();
+    expect(styleOfNode("topic-1")).toEqual(source);
+    expect(styleOfNode("topic-2")).toEqual(source);
+    expect(styleOfNode("topic-3")).toEqual(source);
+    expect(styleOfNode("topic-4")).toEqual(source);
+    expect(styleOfNode("topic-1-1")).toEqual({ fill: "#AAAAAA", shape: "rect" });
+    expect(styleOfNode("topic-2-1")).toBeUndefined();
+    expect(styleOfNode("root")).toBeUndefined();
+
+    // 一次撤销只回退同层更新，子主题从未被碰过。
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOfNode("topic-1")).toEqual(source);
+    expect(styleOfNode("topic-2")).toBeUndefined();
+    expect(styleOfNode("topic-3")).toBeUndefined();
+    expect(styleOfNode("topic-4")).toBeUndefined();
+    expect(styleOfNode("topic-1-1")).toEqual({ fill: "#AAAAAA", shape: "rect" });
+    press(window, { key: "z", ctrlKey: true, shiftKey: true });
+
+    // 更新到子树：来源和全部后代写入同一显式快照，兄弟分支不受影响。
+    control<HTMLButtonElement>('[data-style-action="update-subtree"]').click();
+    expect(styleOfNode("topic-1")).toEqual(source);
+    expect(styleOfNode("topic-1-1")).toEqual(source);
+    expect(styleOfNode("topic-2")).toEqual(source);
+    expect(styleOfNode("topic-2-1")).toBeUndefined();
+    press(window, { key: "z", ctrlKey: true });
+    expect(styleOfNode("topic-1-1")).toEqual({ fill: "#AAAAAA", shape: "rect" });
+    expect(styleOfNode("topic-2")).toEqual(source);
+  });
+
+  it("属性面板逐项设置字体、字号、字重并支持恢复与撤销", () => {
+    press(window, { key: "ArrowRight" });
+    // ArrowRight 把选区移到根的第一个子主题，样式写在该主题而不是根上。
+    const selectedStyle = () => documentOf(harness.view).root.children[0]!.style;
+    const layoutNode = () =>
+      (harness.view as unknown as { layout: ChartLayout }).layout.nodeById.get("topic-1")!;
+    expect(selectedStyle()).toBeUndefined();
+
+    const family = control<HTMLSelectElement>('[data-style-field="fontFamily"]');
+    family.value = "serif";
+    family.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(selectedStyle()).toEqual({ fontFamily: "serif" });
+    expect(control<HTMLElement>('[data-style-state="fontFamily"]').textContent).toBe("已覆盖 · serif");
+    expect(layoutNode().fontFamily).toBe("serif");
+
+    change('[data-style-field="fontSize"]', "44");
+    expect(selectedStyle()).toEqual({ fontFamily: "serif", fontSize: 44 });
+    expect(control<HTMLElement>('[data-style-state="fontSize"]').textContent).toBe("已覆盖 · 44");
+    expect(layoutNode()).toMatchObject({ fontFamily: "serif", fontSize: 44, fontWeight: 600 });
+    expect(control<HTMLInputElement>('[data-style-field="fontSize"]').value).toBe("44");
+
+    change('[data-style-field="fontWeight"]', "700");
+    expect(selectedStyle()).toEqual({ fontFamily: "serif", fontSize: 44, fontWeight: 700 });
+    expect(control<HTMLElement>('[data-style-state="fontWeight"]').textContent).toBe("已覆盖 · 700");
+    expect(layoutNode()).toMatchObject({ fontSize: 44, fontWeight: 700 });
+
+    // 非法字号不写入，界面回到已保存的显式值。
+    change('[data-style-field="fontSize"]', "999");
+    expect(selectedStyle()).toEqual({ fontFamily: "serif", fontSize: 44, fontWeight: 700 });
+    expect(control<HTMLInputElement>('[data-style-field="fontSize"]').value).toBe("44");
+
+    control<HTMLButtonElement>('[data-style-reset="fontSize"]').click();
+    expect(selectedStyle()).toEqual({ fontFamily: "serif", fontWeight: 700 });
+    expect(control<HTMLElement>('[data-style-state="fontSize"]').textContent).toBe("默认 · 36");
+    expect(layoutNode().fontSize).toBe(36);
+
+    press(window, { key: "z", ctrlKey: true });
+    expect(selectedStyle()).toEqual({ fontFamily: "serif", fontSize: 44, fontWeight: 700 });
+    expect(control<HTMLInputElement>('[data-style-field="fontSize"]').value).toBe("44");
+
+    family.value = "";
+    family.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(selectedStyle()).toEqual({ fontSize: 44, fontWeight: 700 });
+    expect(layoutNode().fontFamily).toBe("system-ui, sans-serif");
+    control<HTMLButtonElement>('[data-style-reset="fontWeight"]').click();
+    expect(selectedStyle()).toEqual({ fontSize: 44 });
+    expect(layoutNode().fontWeight).toBe(600);
+  });
+
+  it("浮动格式栏对选中文字设置高亮、字体与字号并恢复", () => {
+    press(window, { key: "ArrowRight" });
+    const element = nodes(harness.view).find((entry) => entry.getAttribute("data-node-id") === "topic-1")!;
+    element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    const editor = editorOf(harness.view);
+    expect(editor.hidden).toBe(false);
+    expect(editor.value).toBe("分支主题");
+    editor.setSelectionRange(0, 2);
+    const bar = harness.view.containerEl.querySelector(".newmind-format-bar") as HTMLElement;
+    expect(bar.hidden).toBe(false);
+
+    (bar.querySelector('[data-highlight="#FFE27A"]') as HTMLButtonElement).click();
+    let spans = documentOf(harness.view).root.children[0]!.spans;
+    expect(spans).toEqual([{ text: "分支", highlight: "#FFE27A" }, { text: "主题" }]);
+    expect(editor.selectionStart).toBe(0);
+    expect(editor.selectionEnd).toBe(2);
+
+    const familySelect = bar.querySelector(".newmind-format-select") as HTMLSelectElement;
+    familySelect.value = "serif";
+    familySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(documentOf(harness.view).root.children[0]!.spans).toEqual([
+      { text: "分支", highlight: "#FFE27A", fontFamily: "serif" },
+      { text: "主题" },
+    ]);
+
+    const sizeInput = bar.querySelector(".newmind-format-input") as HTMLInputElement;
+    sizeInput.value = "20";
+    sizeInput.dispatchEvent(new Event("change", { bubbles: true }));
+    spans = documentOf(harness.view).root.children[0]!.spans;
+    expect(spans).toEqual([
+      { text: "分支", highlight: "#FFE27A", fontFamily: "serif", fontSize: 20 },
+      { text: "主题" },
+    ]);
+
+    press(editor, { key: "Escape" });
+    expect(documentOf(harness.view).root.children[0]!.spans).toEqual(spans);
+    expect(harness.view.containerEl.querySelectorAll(".newmind-text-highlight")).toHaveLength(1);
+    const tspans = Array.from(harness.view.containerEl.querySelectorAll(".newmind-svg tspan"));
+    expect(
+      tspans.some(
+        (tspan) =>
+          tspan.textContent === "分支" &&
+          tspan.getAttribute("font-size") === "20" &&
+          tspan.getAttribute("font-family") === "serif",
+      ),
+    ).toBe(true);
+    expect(tspans.some((tspan) => tspan.textContent === "主题" && tspan.getAttribute("font-size") === "36")).toBe(true);
+
+    (bar.querySelector("[data-highlight-reset]") as HTMLButtonElement).click();
+    spans = documentOf(harness.view).root.children[0]!.spans;
+    expect(spans).toEqual([
+      { text: "分支", fontFamily: "serif", fontSize: 20 },
+      { text: "主题" },
+    ]);
+    expect(harness.view.containerEl.querySelectorAll(".newmind-text-highlight")).toHaveLength(0);
+    expect(() => parseNewMindMarkdown(serializeNewMindMarkdown(documentOf(harness.view)))).not.toThrow();
   });
 
   it("拖动跟手卡绘制主题的检查器样式", () => {
@@ -2386,5 +2932,649 @@ describe("NewMindView XMind 互导结果对话框", () => {
       noticePush.mockRestore();
       errorSpy.mockRestore();
     }
+  });
+});
+
+function auxObjectMarkdown(): string {
+  const root = createNode("中心", "root");
+  const first = createNode("甲", "a");
+  const second = createNode("乙", "b");
+  root.children.push(first, second);
+  root.summaries = [{ id: "sum-1", text: "总览", startIndex: 0, endIndex: 1 }];
+  first.callout = createNode("旁注", "call-1");
+  return serializeNewMindMarkdown({
+    version: 2,
+    root,
+    sheets: [
+      {
+        id: "sheet-objects",
+        title: "对象",
+        root,
+        relationships: [{ id: "rel-1", fromId: "a", toId: "b", text: "依赖" }],
+        boundaries: [{ id: "frame-1", topicIds: ["a", "b"], text: "阶段" }],
+      },
+    ],
+    activeSheetId: "sheet-objects",
+  });
+}
+
+function clickAux(selector: string): void {
+  const target = harness.view.containerEl.querySelector(selector);
+  if (!(target instanceof Element)) throw new Error(`找不到辅助对象：${selector}`);
+  target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
+}
+
+function changeField(field: string, value: string): void {
+  const input = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+    `[data-aux-field="${field}"]`,
+  );
+  if (!input) throw new Error(`找不到弹窗字段：${field}`);
+  input.value = value;
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function auxModal(): HTMLElement {
+  const modal = document.querySelector<HTMLElement>(".newmind-aux-object-modal");
+  if (!modal) throw new Error("找不到辅助对象属性弹窗");
+  return modal;
+}
+
+describe("NewMindView 关系线/外框/概要/标注编辑", () => {
+  it("点击关系线后 Enter 打开属性弹窗，保存文字与样式并持久化", () => {
+    harness.view.setViewData(auxObjectMarkdown(), true);
+    clickAux('[data-relationship-id="rel-1"]');
+    const status = harness.view.containerEl.querySelector(".newmind-status");
+    expect(status?.textContent).toContain("关系线已选中");
+    press(window, { key: "Enter" });
+    expect(auxModal().textContent).toContain("关系线属性");
+    changeField("text", "新依赖");
+    changeField("color", "#112233");
+    changeField("width", "3.5");
+    changeField("linePattern", "dotted");
+    changeField("textColor", "#AABBCC");
+    changeField("fontSize", "18");
+    changeField("fontWeight", "700");
+    const arrowEnd = document.querySelector<HTMLInputElement>('[data-aux-field="arrowEnd"]')!;
+    arrowEnd.checked = true;
+    arrowEnd.dispatchEvent(new Event("change", { bubbles: true }));
+    auxModal().querySelector<HTMLButtonElement>('[data-aux-action="save"]')!.click();
+
+    const relationship = documentOf(harness.view).sheets![0]!.relationships![0]!;
+    expect(relationship).toMatchObject({
+      text: "新依赖",
+      style: {
+        color: "#112233",
+        width: 3.5,
+        linePattern: "dotted",
+        textColor: "#AABBCC",
+        fontSize: 18,
+        fontWeight: 700,
+        arrowEnd: true,
+      },
+    });
+    expect(relationship.style?.dashed).toBeUndefined();
+  });
+
+  it("点击外框与概要分别打开属性弹窗，保存填充、线型和文字", () => {
+    harness.view.setViewData(auxObjectMarkdown(), true);
+    clickAux('[data-boundary-id="frame-1"]');
+    expect(harness.view.containerEl.querySelector(".newmind-status")?.textContent).toContain("外框已选中");
+    press(window, { key: "Enter" });
+    expect(auxModal().textContent).toContain("外框属性");
+    changeField("text", "阶段二");
+    changeField("fill", "#112233");
+    changeField("color", "#445566");
+    changeField("width", "3");
+    changeField("linePattern", "dashed");
+    auxModal().querySelector<HTMLButtonElement>('[data-aux-action="save"]')!.click();
+    expect(documentOf(harness.view).sheets![0]!.boundaries![0]).toMatchObject({
+      text: "阶段二",
+      style: { fill: "#112233", color: "#445566", width: 3, linePattern: "dashed" },
+    });
+
+    clickAux('[data-summary-id="sum-1"]');
+    expect(harness.view.containerEl.querySelector(".newmind-status")?.textContent).toContain("概要已选中");
+    press(window, { key: "Enter" });
+    expect(auxModal().textContent).toContain("概要属性");
+    changeField("text", "新总览");
+    changeField("fill", "#223344");
+    changeField("color", "#556677");
+    changeField("linePattern", "dotted");
+    auxModal().querySelector<HTMLButtonElement>('[data-aux-action="save"]')!.click();
+    expect(documentOf(harness.view).root.summaries![0]).toMatchObject({
+      text: "新总览",
+      style: { fill: "#223344", color: "#556677", linePattern: "dotted" },
+    });
+  });
+
+  it("双击标注打开属性弹窗，保存后点击并按 Delete 可删除", () => {
+    harness.view.setViewData(auxObjectMarkdown(), true);
+    clickAux('[data-callout-id="call-1"]');
+    expect(harness.view.containerEl.querySelector(".newmind-status")?.textContent).toContain("标注已选中");
+    const calloutBox = harness.view.containerEl.querySelector('[data-callout-id="call-1"]')!;
+    calloutBox.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    expect(auxModal().textContent).toContain("标注属性");
+    changeField("text", "新旁注");
+    changeField("fill", "#1E3A8A");
+    changeField("color", "#60A5FA");
+    changeField("width", "3");
+    changeField("textColor", "#FFFFFF");
+    auxModal().querySelector<HTMLButtonElement>('[data-aux-action="save"]')!.click();
+    expect(documentOf(harness.view).root.children[0]!.callout).toMatchObject({
+      text: "新旁注",
+      style: { fill: "#1E3A8A", borderColor: "#60A5FA", borderWidth: 3, textColor: "#FFFFFF" },
+    });
+
+    clickAux('[data-callout-id="call-1"]');
+    press(window, { key: "Delete" });
+    expect(documentOf(harness.view).root.children[0]!.callout).toBeUndefined();
+  });
+});
+
+describe("NewMindView 大纲面板", () => {
+  beforeEach(() => {
+    // 真实焦点需要元素在 document 里。
+    document.body.appendChild(harness.view.containerEl);
+  });
+
+  const panel = () =>
+    harness.view.containerEl.querySelector(".newmind-outline-panel") as HTMLElement;
+  const row = (id: string) =>
+    harness.view.containerEl.querySelector(`.newmind-outliner-row[data-id="${id}"]`) as HTMLElement | null;
+  const input = (id: string) => row(id)?.querySelector(".newmind-outliner-input") as HTMLInputElement;
+  const rowIds = () =>
+    Array.from(harness.view.containerEl.querySelectorAll(".newmind-outliner-row")).map((el) =>
+      el.getAttribute("data-id"),
+    );
+  const pressKey = (target: EventTarget, init: KeyboardEventInit) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+  const button = (label: string) =>
+    Array.from(panel().querySelectorAll<HTMLButtonElement>(".newmind-outline-actions button")).find(
+      (entry) => entry.textContent === label,
+    )!;
+  const viewStore = () =>
+    (
+      harness.view as unknown as {
+        store: {
+          getState(): { selectedId: string };
+          undo(): boolean;
+          execute(command: unknown): unknown;
+        };
+      }
+    ).store;
+
+  it("打开大纲面板为右侧停靠视图，开合状态进入视图 state 并可恢复", async () => {
+    expect(panel().hidden).toBe(true);
+    harness.view.openOutliner();
+    expect(panel().hidden).toBe(false);
+    expect(rowIds()).toEqual([
+      "root",
+      "topic-1",
+      "topic-1-1",
+      "topic-2",
+      "topic-2-1",
+      "topic-3",
+      "topic-3-1",
+      "topic-4",
+      "topic-4-1",
+    ]);
+    expect(harness.view.getState().outlineOpen).toBe(true);
+    expect(document.activeElement).toBe(input("root"));
+
+    (panel().querySelector(".newmind-outline-close") as HTMLButtonElement).click();
+    expect(panel().hidden).toBe(true);
+    expect(harness.view.getState().outlineOpen).toBe(false);
+
+    await harness.view.setState({ outlineOpen: true }, {} as never);
+    expect(panel().hidden).toBe(false);
+    harness.view.toggleOutliner();
+    expect(panel().hidden).toBe(true);
+  });
+
+  it("大纲输入与画布双向同步：改文字走同一 store/撤销栈，画布选择高亮对应行", () => {
+    harness.view.openOutliner();
+    const canvas = harness.view.containerEl.querySelector(".newmind-canvas-wrap") as HTMLElement;
+    canvas.focus();
+    press(window, { key: " " });
+    const editor = editorOf(harness.view);
+    editor.value = "画布原地编辑";
+    press(editor, { key: "Enter" });
+    expect(documentOf(harness.view).root.text).toBe("画布原地编辑");
+    expect(input("root").value).toBe("画布原地编辑");
+
+    const rootInput = input("root");
+    rootInput.focus();
+    rootInput.value = "大纲改名";
+    rootInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(documentOf(harness.view).root.text).toBe("大纲改名");
+    expect(
+      Array.from(harness.view.containerEl.querySelectorAll(".newmind-svg text")).some(
+        (el) => el.textContent === "大纲改名",
+      ),
+    ).toBe(true);
+
+    harness.view.runCommand({ type: "select", id: "topic-2" });
+    expect(row("topic-2")!.classList.contains("is-selected")).toBe(true);
+    expect(row("root")!.classList.contains("is-selected")).toBe(false);
+
+    viewStore().execute({ type: "set-text", id: "topic-2", text: "画布改名" });
+    expect(input("topic-2").value).toBe("画布改名");
+
+    input("topic-3").focus();
+    expect(viewStore().getState().selectedId).toBe("topic-3");
+    expect(row("topic-3")!.classList.contains("is-selected")).toBe(true);
+  });
+
+  it("键盘支持新增同级/子主题、缩进/反缩进、上下排序与空行删除，且可撤销", () => {
+    harness.view.openOutliner();
+    const second = input("topic-2");
+    second.focus();
+
+    pressKey(second, { key: "Enter" });
+    let doc = documentOf(harness.view);
+    expect(doc.root.children).toHaveLength(5);
+    const created = doc.root.children[2]!;
+    expect(created.text).toBe("分支主题");
+    expect(viewStore().getState().selectedId).toBe(created.id);
+    const createdInput = input(created.id);
+    expect(document.activeElement).toBe(createdInput);
+    expect(createdInput.selectionStart).toBe(0);
+    expect(createdInput.selectionEnd).toBe(createdInput.value.length);
+
+    createdInput.value = "新同级";
+    createdInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(documentOf(harness.view).root.children[2]!.text).toBe("新同级");
+
+    pressKey(createdInput, { key: "Enter", ctrlKey: true });
+    doc = documentOf(harness.view);
+    const child = doc.root.children[2]!.children[0]!;
+    expect(child.text).toBe("子主题");
+    const childInput = input(child.id);
+    expect(document.activeElement).toBe(childInput);
+    childInput.value = "新子主题";
+    childInput.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(documentOf(harness.view).root.children[2]!.children[0]!.text).toBe("新子主题");
+
+    childInput.value = "";
+    pressKey(childInput, { key: "Backspace" });
+    expect(documentOf(harness.view).root.children[2]!.children).toHaveLength(0);
+    expect(row(child.id)).toBeNull();
+    expect(document.activeElement).toBe(input(created.id));
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children[2]!.children[0]!.text).toBe("新子主题");
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children[2]!.children[0]!.text).toBe("子主题");
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children[2]!.children).toHaveLength(0);
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children[2]!.text).toBe("分支主题");
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children).toHaveLength(4);
+    // 重做回新增同级主题，后面继续测缩进/排序。
+    viewStore().execute({ type: "select", id: "topic-2" });
+    input("topic-2").focus();
+    pressKey(input("topic-2"), { key: "Enter" });
+    doc = documentOf(harness.view);
+    expect(doc.root.children).toHaveLength(5);
+    // 重新创建后 id 可能不同：以当前结构为准。
+    const recreated = doc.root.children[2]!;
+    expect(recreated.text).toBe("分支主题");
+    expect(document.activeElement).toBe(input(recreated.id));
+
+    const topic2 = input("topic-2");
+    topic2.focus();
+    pressKey(topic2, { key: "Tab" });
+    doc = documentOf(harness.view);
+    expect(doc.root.children.map((node) => node.id)).toEqual(["topic-1", recreated.id, "topic-3", "topic-4"]);
+    expect(doc.root.children[0]!.children.map((node) => node.id)).toEqual(["topic-1-1", "topic-2"]);
+    expect(document.activeElement).toBe(input("topic-2"));
+
+    pressKey(input("topic-2"), { key: "Tab", shiftKey: true });
+    doc = documentOf(harness.view);
+    expect(doc.root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      "topic-2",
+      recreated.id,
+      "topic-3",
+      "topic-4",
+    ]);
+    expect(doc.root.children[0]!.children.map((node) => node.id)).toEqual(["topic-1-1"]);
+
+    pressKey(input("topic-2"), { key: "ArrowDown", altKey: true });
+    expect(documentOf(harness.view).root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      recreated.id,
+      "topic-2",
+      "topic-3",
+      "topic-4",
+    ]);
+    expect(document.activeElement).toBe(input("topic-2"));
+    pressKey(input("topic-2"), { key: "ArrowUp", altKey: true });
+    expect(documentOf(harness.view).root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      "topic-2",
+      recreated.id,
+      "topic-3",
+      "topic-4",
+    ]);
+  });
+
+  it("折叠状态在画布与大纲共用；查找过滤命中并在 Enter 时展开定位", () => {
+    harness.view.openOutliner();
+    (row("topic-1")!.querySelector(".newmind-outliner-toggle") as HTMLButtonElement).click();
+    expect(documentOf(harness.view).root.children[0]!.collapsed).toBe(true);
+    expect(row("topic-1-1")).toBeNull();
+    expect(nodes(harness.view)).toHaveLength(8);
+
+    harness.view.runCommand({ type: "select", id: "topic-2" });
+    harness.view.runCommand({ type: "toggle-collapse", id: "topic-2" });
+    expect(row("topic-2-1")).toBeNull();
+    expect(nodes(harness.view)).toHaveLength(7);
+
+    const search = panel().querySelector(".newmind-outline-search") as HTMLInputElement;
+    search.focus();
+    search.value = "子主题";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(panel().querySelector(".newmind-outline-count")!.textContent).toBe("4 个匹配");
+    expect(row("topic-1-1")).not.toBeNull();
+    expect(row("topic-2-1")).not.toBeNull();
+    expect(panel().querySelectorAll(".newmind-outliner-row.is-match")).toHaveLength(4);
+
+    pressKey(search, { key: "Enter" });
+    expect(viewStore().getState().selectedId).toBe("topic-1-1");
+    expect(documentOf(harness.view).root.children[0]!.collapsed).toBeUndefined();
+    expect(panel().querySelector(".newmind-outline-count")!.textContent).toBe("1/4");
+    expect(document.activeElement).toBe(search);
+    expect(row("topic-1-1")!.classList.contains("is-selected")).toBe(true);
+
+    pressKey(search, { key: "Enter" });
+    expect(viewStore().getState().selectedId).toBe("topic-2-1");
+    expect(documentOf(harness.view).root.children[1]!.collapsed).toBeUndefined();
+    expect(panel().querySelector(".newmind-outline-count")!.textContent).toBe("2/4");
+
+    pressKey(search, { key: "Enter", shiftKey: true });
+    expect(viewStore().getState().selectedId).toBe("topic-1-1");
+    expect(panel().querySelector(".newmind-outline-count")!.textContent).toBe("1/4");
+
+    search.value = "不存在的主题";
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(panel().querySelector(".newmind-outline-count")!.textContent).toBe("无匹配");
+    expect(rowIds()).toEqual([]);
+    expect(panel().querySelector(".newmind-outline-empty")!.textContent).toContain("没有匹配");
+
+    pressKey(search, { key: "Escape" });
+    expect(search.value).toBe("");
+    expect(rowIds()).toHaveLength(9);
+    expect((panel().querySelector(".newmind-outline-empty") as HTMLElement).hidden).toBe(true);
+  });
+
+  it("拖动手柄可排序或降级为子主题，并产生一步可撤销的 move-node", () => {
+    harness.view.openOutliner();
+    const mockRects = (): void => {
+      const rows = Array.from(harness.view.containerEl.querySelectorAll(".newmind-outliner-row")) as HTMLElement[];
+      rows.forEach((el, index) => {
+        const top = index * 30;
+        el.getBoundingClientRect = () =>
+          ({
+            top,
+            bottom: top + 28,
+            height: 28,
+            left: 0,
+            right: 200,
+            width: 200,
+            x: 0,
+            y: top,
+            toJSON: () => ({}),
+          }) as DOMRect;
+      });
+    };
+    mockRects();
+
+    const handle = row("topic-3")!.querySelector(".newmind-outliner-handle") as HTMLElement;
+    handle.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientY: 160 }));
+    window.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, cancelable: true, clientY: 94 }));
+    expect(row("topic-2")!.classList.contains("is-drop-before")).toBe(true);
+    window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, cancelable: true, clientY: 94 }));
+    let doc = documentOf(harness.view);
+    expect(doc.root.children.map((node) => node.id)).toEqual(["topic-1", "topic-3", "topic-2", "topic-4"]);
+    expect(doc.root.children[1]!.children.map((node) => node.id)).toEqual(["topic-3-1"]);
+    expect(viewStore().getState().selectedId).toBe("topic-3");
+
+    expect(viewStore().undo()).toBe(true);
+    expect(documentOf(harness.view).root.children.map((node) => node.id)).toEqual([
+      "topic-1",
+      "topic-2",
+      "topic-3",
+      "topic-4",
+    ]);
+
+    mockRects();
+    const handle4 = row("topic-4")!.querySelector(".newmind-outliner-handle") as HTMLElement;
+    handle4.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, clientY: 220 }));
+    window.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, cancelable: true, clientY: 104 }));
+    expect(row("topic-2")!.classList.contains("is-drop-child")).toBe(true);
+    window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true, cancelable: true, clientY: 104 }));
+    doc = documentOf(harness.view);
+    expect(doc.root.children.map((node) => node.id)).toEqual(["topic-1", "topic-2", "topic-3"]);
+    expect(doc.root.children[1]!.children.map((node) => node.id)).toEqual(["topic-2-1", "topic-4"]);
+  });
+
+  it("面板按钮可新增子主题/同级并删除所选；根主题不可删除", () => {
+    harness.view.openOutliner();
+    input("topic-2").focus();
+    button("＋ 子主题").click();
+    let doc = documentOf(harness.view);
+    expect(doc.root.children[1]!.children).toHaveLength(2);
+    const createdId = doc.root.children[1]!.children[1]!.id;
+    expect(input(createdId)).not.toBeNull();
+    expect(document.activeElement).toBe(input(createdId));
+
+    button("删除").click();
+    expect(documentOf(harness.view).root.children[1]!.children).toHaveLength(1);
+    expect(row(createdId)).toBeNull();
+
+    input("root").focus();
+    expect(button("删除").disabled).toBe(true);
+    button("＋ 主题").click();
+    doc = documentOf(harness.view);
+    expect(doc.root.children).toHaveLength(5);
+    expect(document.activeElement).toBe(input(doc.root.children[4]!.id));
+  });
+});
+
+describe("NewMindView 查找替换与主题筛选 2.0", () => {
+  const searchFixture = () => {
+    const root = createNode("中心主题", "root");
+    root.note = "根备注";
+    const alpha = createNode("Alpha 项目", "alpha");
+    alpha.note = "Alpha 备注";
+    alpha.markers = ["priority-1", "flag-red"];
+    alpha.labels = ["工作", "重要"];
+    alpha.todo = true;
+    const alphabet = createNode("alphabet", "alphabet");
+    alphabet.note = "ALPHA 子备注";
+    alphabet.labels = ["工作"];
+    alpha.children.push(alphabet);
+    const lower = createNode("alpha", "lower");
+    lower.markers = ["task-start"];
+    lower.labels = ["生活"];
+    lower.todo = false;
+    const beta = createNode("Beta", "beta");
+    beta.note = "alpha keyword";
+    root.children.push(alpha, lower, beta);
+    return { version: 2 as const, root };
+  };
+
+  const findBar = () => harness.view.containerEl.querySelector(".newmind-find-bar") as HTMLElement;
+  const findInput = () => findBar().querySelector('input[type="search"]') as HTMLInputElement;
+  const replaceInput = () => findBar().querySelectorAll('input[type="text"]')[0] as HTMLInputElement;
+  const labelInput = () =>
+    findBar().querySelector(".newmind-find-label") as HTMLInputElement;
+  const findButton = (label: string, scope: ParentNode = findBar()) =>
+    Array.from(scope.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent === label,
+    )!;
+  const findSelect = (label: string) =>
+    findBar().querySelector(`select[aria-label="${label}"]`) as HTMLSelectElement;
+  const count = () => findBar().querySelector(".newmind-find-count")!.textContent;
+  const banner = () => harness.view.containerEl.querySelector(".newmind-filter-banner") as HTMLElement;
+  const selectedId = () =>
+    (harness.view as unknown as { store: { getState(): { selectedId: string } } }).store.getState().selectedId;
+  const change = (element: HTMLInputElement | HTMLSelectElement, value: string, eventType = "change") => {
+    element.value = value;
+    element.dispatchEvent(new Event(eventType, { bubbles: true }));
+  };
+  const typeFind = (value: string) => change(findInput(), value, "input");
+
+  beforeEach(() => {
+    harness.view.setViewData(serializeNewMindMarkdown(searchFixture()), true);
+  });
+
+  it("支持大小写、全词与范围（主题/备注），替换沿用同一组选项", () => {
+    harness.view.openFind();
+    expect(findBar().hidden).toBe(false);
+    typeFind("alpha");
+    expect(count()).toBe("1/4");
+    expect(selectedId()).toBe("alpha");
+
+    findButton("Aa").click();
+    expect(findButton("Aa").getAttribute("aria-pressed")).toBe("true");
+    expect(count()).toBe("1/3");
+    expect(selectedId()).toBe("alphabet");
+
+    change(findSelect("查找范围"), "note");
+    expect(count()).toBe("1/1");
+    expect(selectedId()).toBe("beta");
+
+    findButton("Aa").click();
+    expect(count()).toBe("1/3");
+    expect(selectedId()).toBe("alpha");
+
+    change(findSelect("查找范围"), "topic");
+    findButton("全词").click();
+    expect(count()).toBe("1/2");
+    expect(selectedId()).toBe("alpha");
+
+    replaceInput().value = "Gamma";
+    findButton("替换全部").click();
+    const doc = documentOf(harness.view);
+    expect(doc.root.children[0]!.text).toBe("Gamma 项目");
+    expect(doc.root.children[0]!.note).toBe("Alpha 备注");
+    expect(doc.root.children[0]!.children[0]!.text).toBe("alphabet");
+    expect(doc.root.children[1]!.text).toBe("Gamma");
+    expect(doc.root.children[2]!.note).toBe("alpha keyword");
+    expect(count()).toBe("0/0");
+
+    findButton("显示全部").click();
+    expect(findInput().value).toBe("");
+    expect(findSelect("查找范围").value).toBe("all");
+    expect(findButton("Aa").getAttribute("aria-pressed")).toBe("false");
+    expect(findButton("全词").getAttribute("aria-pressed")).toBe("false");
+    expect(count()).toBe("0/0");
+  });
+
+  it("按标记、标签（逗号 AND）与待办筛选，并可用仅显示匹配真正隔离", () => {
+    harness.view.openFind();
+    change(findSelect("按标记筛选"), "priority-1");
+    expect(count()).toBe("1/1");
+    expect(selectedId()).toBe("alpha");
+    expect(banner().hidden).toBe(false);
+    expect(banner().textContent).toContain("筛选命中 1 / 5 个主题");
+    expect(nodes(harness.view)).toHaveLength(5);
+
+    const isolate = findBar().querySelector('input[type="checkbox"]') as HTMLInputElement;
+    isolate.checked = true;
+    isolate.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(nodes(harness.view)).toHaveLength(2);
+    expect(harness.view.containerEl.querySelector('[data-node-id="alphabet"]')).toBeNull();
+    expect(banner().textContent).toContain("仅显示 2 / 5 个主题");
+    expect(documentOf(harness.view).root.children[0]!.children).toHaveLength(1);
+
+    change(findSelect("按标记筛选"), "");
+    change(labelInput(), "工作", "input");
+    expect(count()).toBe("1/2");
+    expect(nodes(harness.view)).toHaveLength(3);
+    expect(banner().textContent).toContain("仅显示 3 / 5 个主题");
+
+    change(labelInput(), "工作, 重要", "input");
+    expect(count()).toBe("1/1");
+    expect(selectedId()).toBe("alpha");
+    expect(nodes(harness.view)).toHaveLength(2);
+
+    change(labelInput(), "", "input");
+    change(findSelect("按待办筛选"), "done");
+    expect(count()).toBe("1/1");
+    expect(selectedId()).toBe("alpha");
+    change(findSelect("按待办筛选"), "open");
+    expect(count()).toBe("1/1");
+    expect(selectedId()).toBe("lower");
+    expect(nodes(harness.view)).toHaveLength(2);
+    change(findSelect("按待办筛选"), "has");
+    expect(count()).toBe("1/2");
+    expect(nodes(harness.view)).toHaveLength(3);
+    change(findSelect("按待办筛选"), "none");
+    expect(count()).toBe("1/3");
+    expect(nodes(harness.view)).toHaveLength(4);
+
+    // 查询 + 结构筛选组合：没有命中时隔离失效、回到全图，横幅仍给出退出提示。
+    change(findSelect("按待办筛选"), "any");
+    typeFind("Beta");
+    expect(count()).toBe("1/1");
+    change(findSelect("按待办筛选"), "done");
+    expect(count()).toBe("0/0");
+    expect(nodes(harness.view)).toHaveLength(5);
+    expect(banner().textContent).toContain("没有匹配的主题");
+
+    // 标记：有任何标记。
+    findButton("显示全部").click();
+    change(findSelect("按标记筛选"), "__any__");
+    expect(count()).toBe("1/2");
+    expect(selectedId()).toBe("alpha");
+  });
+
+  it("隔离后替换只作用于当前匹配/筛选主题，隐藏节点保持原样", () => {
+    harness.view.openFind();
+    typeFind("alpha");
+    change(labelInput(), "工作", "input");
+    expect(count()).toBe("1/2");
+    expect(selectedId()).toBe("alpha");
+    const isolate = findBar().querySelector('input[type="checkbox"]') as HTMLInputElement;
+    isolate.checked = true;
+    isolate.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(nodes(harness.view)).toHaveLength(3);
+
+    replaceInput().value = "X";
+    findButton("替换全部").click();
+    const doc = documentOf(harness.view);
+    expect(doc.root.children[0]!.text).toBe("X 项目");
+    expect(doc.root.children[0]!.note).toBe("X 备注");
+    expect(doc.root.children[0]!.children[0]!.text).toBe("Xbet");
+    expect(doc.root.children[0]!.children[0]!.note).toBe("X 子备注");
+    expect(doc.root.children[1]!.text).toBe("alpha");
+    expect(doc.root.children[2]!.note).toBe("alpha keyword");
+    expect(nodes(harness.view)).toHaveLength(5);
+    expect(banner().textContent).toContain("没有匹配的主题");
+
+    // 键盘 Escape 关闭查找栏并清空筛选，回到全图。
+    findInput().dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    expect(findBar().hidden).toBe(true);
+    expect(isolate.checked).toBe(false);
+    expect(labelInput().value).toBe("");
+    expect(banner().hidden).toBe(true);
+    expect(nodes(harness.view)).toHaveLength(5);
+  });
+
+  it("查找定位会展开折叠的祖先并选中命中", () => {
+    harness.view.runCommand({ type: "select", id: "alpha" });
+    harness.view.runCommand({ type: "toggle-collapse", id: "alpha" });
+    expect(documentOf(harness.view).root.children[0]!.collapsed).toBe(true);
+    harness.view.openFind();
+    typeFind("alphabet");
+    expect(count()).toBe("1/1");
+    expect(documentOf(harness.view).root.children[0]!.collapsed).toBeUndefined();
+    expect(selectedId()).toBe("alphabet");
+    expect(nodes(harness.view)).toHaveLength(5);
   });
 });
